@@ -2,7 +2,7 @@
 // src/components/HomeSection.js — App Guide + Instant Global Search
 // ============================================================================
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect, useRef } from 'react';
 import {
   View,
   Text,
@@ -31,6 +31,10 @@ import {
   hapticTap
 } from '../utils/helpers';
 import VaultItemCard from './VaultItemCard';
+import PaginationBar from './PaginationBar';
+import { computeSavingsGoalStats } from '../utils/savingsSync';
+
+const SEARCH_PAGE_SIZE = 8;
 
 const FEATURE_GUIDE = [
   {
@@ -53,6 +57,13 @@ const FEATURE_GUIDE = [
     icon: 'credit-card',
     summary:
       'Add your current cash on hand (e.g. ₱2,000) and log daily spending like ₱20 pamasahe with automatic deduction and date tracking.'
+  },
+  {
+    id: 'SAVINGS',
+    title: 'Savings (Alkansya & Goals)',
+    icon: 'target',
+    summary:
+      'Keep a simple Alkansya piggy bank separate from specific buying Goals — plus optional Save Together with offline Messenger sync links.'
   },
   {
     id: 'ANALYTICS',
@@ -109,6 +120,9 @@ export default function HomeSection({
   items = [],
   expenses = [],
   events = [],
+  savingsGoals = [],
+  savingsEntries = [],
+  savingsStats = { totalSaved: 0, goalCount: 0 },
   acknowledgedAlerts = {},
   onAcknowledgeAlert,
   stats,
@@ -131,6 +145,8 @@ export default function HomeSection({
   const styles = useMemo(() => makeStyles(colors), [colors]);
 
   const [globalQuery, setGlobalQuery] = useState('');
+  const [searchPage, setSearchPage] = useState(1);
+  const scrollRef = useRef(null);
   const [welcomeExpanded, setWelcomeExpanded] = useState(
     () => items.length + expenses.length + events.length === 0
   );
@@ -157,6 +173,60 @@ export default function HomeSection({
       return q.split(/\s+/).every((w) => hay.includes(w));
     });
   }, [events, globalQuery]);
+
+  const matchingSavings = useMemo(() => {
+    const q = globalQuery.trim().toLowerCase();
+    if (!q) return [];
+    return savingsGoals.filter((g) => {
+      const hay = `${g.title} ${g.category || ''} ${g.ownerName || ''} ${g.partnerName || ''} ${g.note || ''}`.toLowerCase();
+      return q.split(/\s+/).every((w) => hay.includes(w));
+    });
+  }, [savingsGoals, globalQuery]);
+
+  const combinedSearchResults = useMemo(() => {
+    return [
+      ...matchingEvents.map((ev) => ({ kind: 'EVENT', key: `ev_${ev.id}`, data: ev })),
+      ...matchingSavings.map((sg) => ({ kind: 'SAVING', key: `sg_${sg.id}`, data: sg })),
+      ...matchingItems.map((it) => ({ kind: 'ITEM', key: `it_${it.id}`, data: it })),
+      ...matchingExpenses.map((ex) => ({ kind: 'EXPENSE', key: `ex_${ex.id}`, data: ex }))
+    ];
+  }, [matchingEvents, matchingSavings, matchingItems, matchingExpenses]);
+
+  const searchTotalPages = Math.max(
+    1,
+    Math.ceil(combinedSearchResults.length / SEARCH_PAGE_SIZE)
+  );
+  const safeSearchPage = Math.min(searchPage, searchTotalPages);
+
+  useEffect(() => {
+    setSearchPage(1);
+  }, [globalQuery]);
+
+  useEffect(() => {
+    if (searchPage > searchTotalPages) setSearchPage(searchTotalPages);
+  }, [searchPage, searchTotalPages]);
+
+  const paginatedSearchSlice = useMemo(() => {
+    const start = (safeSearchPage - 1) * SEARCH_PAGE_SIZE;
+    return combinedSearchResults.slice(start, start + SEARCH_PAGE_SIZE);
+  }, [combinedSearchResults, safeSearchPage]);
+
+  const pageEvents = useMemo(
+    () => paginatedSearchSlice.filter((r) => r.kind === 'EVENT').map((r) => r.data),
+    [paginatedSearchSlice]
+  );
+  const pageSavings = useMemo(
+    () => paginatedSearchSlice.filter((r) => r.kind === 'SAVING').map((r) => r.data),
+    [paginatedSearchSlice]
+  );
+  const pageItems = useMemo(
+    () => paginatedSearchSlice.filter((r) => r.kind === 'ITEM').map((r) => r.data),
+    [paginatedSearchSlice]
+  );
+  const pageExpenses = useMemo(
+    () => paginatedSearchSlice.filter((r) => r.kind === 'EXPENSE').map((r) => r.data),
+    [paginatedSearchSlice]
+  );
 
   const upcomingEvents = useMemo(() => {
     return events
@@ -189,6 +259,7 @@ export default function HomeSection({
     if (id === 'CALENDAR') return `${events.length || 0}`;
     if (id === 'COMPANION') return companionProgress ? `Lv ${companionProgress.level}` : 'Lv 1';
     if (id === 'EXPENSES') return formatPeso(expenseStats.balance);
+    if (id === 'SAVINGS') return formatPeso(savingsStats?.totalSaved || 0);
     if (id === 'ANALYTICS') return formatPeso(expenseStats.totalSpent);
     if (id === 'NOTE') return `${stats.notes || 0}`;
     if (id === 'VOICE') return `${stats.voiceMemos || 0}`;
@@ -235,6 +306,7 @@ export default function HomeSection({
       </View>
 
       <ScrollView
+        ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
@@ -244,16 +316,14 @@ export default function HomeSection({
           <>
             <View style={styles.resultsHeader}>
               <Text style={styles.sectionHeading}>
-                GLOBAL RESULTS ({matchingItems.length + matchingExpenses.length + matchingEvents.length})
+                GLOBAL RESULTS ({combinedSearchResults.length})
               </Text>
               <TouchableOpacity onPress={() => setGlobalQuery('')}>
                 <Text style={styles.clearLink}>Clear</Text>
               </TouchableOpacity>
             </View>
 
-            {matchingItems.length === 0 &&
-            matchingExpenses.length === 0 &&
-            matchingEvents.length === 0 ? (
+            {combinedSearchResults.length === 0 ? (
               <View style={styles.noResultsBox}>
                 <Feather name="search" size={22} color={colors.textMuted} />
                 <Text style={styles.noResultsTitle}>Nothing matched "{globalQuery}"</Text>
@@ -263,10 +333,10 @@ export default function HomeSection({
               </View>
             ) : (
               <>
-                {matchingEvents.length > 0 && (
+                {pageEvents.length > 0 && (
                   <View style={{ marginBottom: 8 }}>
                     <Text style={styles.sectionHeading}>MATCHING CALENDAR DATES</Text>
-                    {matchingEvents.map((ev) => {
+                    {pageEvents.map((ev) => {
                       const st = computeEventStats(ev);
                       return (
                         <TouchableOpacity
@@ -292,7 +362,40 @@ export default function HomeSection({
                     })}
                   </View>
                 )}
-                {matchingItems.map((item) => (
+                {pageSavings.length > 0 && (
+                  <View style={{ marginBottom: 8 }}>
+                    <Text style={styles.sectionHeading}>MATCHING SAVINGS GOALS</Text>
+                    {pageSavings.map((goal) => {
+                      const st = computeSavingsGoalStats(goal, savingsEntries);
+                      return (
+                        <TouchableOpacity
+                          key={goal.id}
+                          style={styles.expResultRow}
+                          onPress={() => onSelectSection('SAVINGS')}
+                          activeOpacity={0.75}
+                        >
+                          <View style={styles.expIconBox}>
+                            <Feather
+                              name={goal.mode === 'TOGETHER' ? 'users' : 'target'}
+                              size={14}
+                              color={colors.textSecondary}
+                            />
+                          </View>
+                          <View style={{ flex: 1 }}>
+                            <Text style={styles.expTitle}>{goal.title}</Text>
+                            <Text style={styles.expMeta}>
+                              {goal.mode === 'TOGETHER' ? 'Save Together' : 'Solo'} • {st.progressPct}% of {formatPeso(goal.targetAmount)}
+                            </Text>
+                          </View>
+                          <Text style={[styles.expAmount, { color: colors.success }]}>
+                            {formatPeso(st.savedAmount)}
+                          </Text>
+                        </TouchableOpacity>
+                      );
+                    })}
+                  </View>
+                )}
+                {pageItems.map((item) => (
                   <VaultItemCard
                     key={item.id}
                     item={item}
@@ -309,10 +412,10 @@ export default function HomeSection({
                   />
                 ))}
 
-                {matchingExpenses.length > 0 && (
+                {pageExpenses.length > 0 && (
                   <View style={{ marginTop: 6 }}>
                     <Text style={styles.sectionHeading}>MATCHING EXPENSES & CASH</Text>
-                    {matchingExpenses.map((exp) => {
+                    {pageExpenses.map((exp) => {
                       const isCashIn = exp.kind === 'CASH_IN';
                       return (
                         <TouchableOpacity
@@ -349,6 +452,17 @@ export default function HomeSection({
                     })}
                   </View>
                 )}
+
+                <PaginationBar
+                  currentPage={safeSearchPage}
+                  totalItems={combinedSearchResults.length}
+                  pageSize={SEARCH_PAGE_SIZE}
+                  itemLabel="results"
+                  onPageChange={(nextPage) => {
+                    setSearchPage(nextPage);
+                    scrollRef.current?.scrollTo?.({ y: 0, animated: true });
+                  }}
+                />
               </>
             )}
           </>

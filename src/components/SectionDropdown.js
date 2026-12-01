@@ -21,6 +21,7 @@ export default function SectionDropdown({
   onSelectSection,
   stats,
   expenseBalance = 0,
+  savingsTotal = 0,
   eventCount = 0,
   companionLevel = 1,
   compact = false
@@ -35,6 +36,7 @@ export default function SectionDropdown({
   function getRightBadge(sectionId) {
     if (sectionId === 'HOME' || sectionId === 'ANALYTICS') return null;
     if (sectionId === 'EXPENSES') return formatPeso(expenseBalance);
+    if (sectionId === 'SAVINGS') return formatPeso(savingsTotal);
     if (sectionId === 'CALENDAR') return String(eventCount || 0);
     if (sectionId === 'COMPANION') return `Lv ${companionLevel || 1}`;
     if (sectionId === 'NOTE') return String(stats.notes || 0);

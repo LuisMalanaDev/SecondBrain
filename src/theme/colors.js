@@ -97,6 +97,7 @@ export function useTheme() {
 export const VAULT_SECTIONS = [
   { id: 'HOME', label: 'Home', description: 'App guide & global search', icon: 'home' },
   { id: 'EXPENSES', label: 'Expenses', description: 'Cash on hand & daily spending', icon: 'credit-card' },
+  { id: 'SAVINGS', label: 'Savings', description: 'Alkansya, solo goals & Save Together', icon: 'target' },
   { id: 'ANALYTICS', label: 'Analytics', description: 'Cash flow & spending insights', icon: 'bar-chart-2' },
   { id: 'CALENDAR', label: 'Calendar', description: 'Birthdays, anniversaries & countdowns', icon: 'calendar' },
   { id: 'COMPANION', label: 'Vault Tree', description: 'Live monochrome companion grown by all sections', icon: 'aperture' },

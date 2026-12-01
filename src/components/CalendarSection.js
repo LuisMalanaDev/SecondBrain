@@ -3,7 +3,7 @@
 // Calendar & Milestones: Birthdays, Monthsaries, Anniversaries & Alerts
 // ============================================================================
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useRef, useEffect } from 'react';
 import {
   Modal,
   View,
@@ -39,11 +39,15 @@ import {
 import {
   ensureNotificationChannelAndPermission,
   sendTestReminderNotification,
+  sendScheduledTestNotification,
   getScheduledEventAlertsSummary,
   parseNotifyTime,
   getNextHourlyAlertDate,
   formatClockTime12h
 } from '../utils/eventNotifications';
+import PaginationBar from './PaginationBar';
+
+const CALENDAR_PAGE_SIZE = 6;
 
 const WEEKDAYS = ['Su', 'Mo', 'Tu', 'We', 'Th', 'Fr', 'Sa'];
 
@@ -94,6 +98,8 @@ export default function CalendarSection({
   const [viewMonth, setViewMonth] = useState(now.getMonth() + 1); // 1..12
   const [selectedDay, setSelectedDay] = useState(null); // 1..31 or null
   const [filterType, setFilterType] = useState('ALL');
+  const [page, setPage] = useState(1);
+  const scrollRef = useRef(null);
 
   // Add / Edit Modal State
   const [modalOpen, setModalOpen] = useState(false);
@@ -110,12 +116,12 @@ export default function CalendarSection({
   const [note, setNote] = useState('');
   const [formError, setFormError] = useState('');
 
-  React.useEffect(() => {
+  useEffect(() => {
     const t = setTimeout(() => {
       getScheduledEventAlertsSummary().then((list) => setQueuedCount(list.length));
-    }, 350);
+    }, 800);
     return () => clearTimeout(t);
-  }, [events, notificationsEnabled]);
+  }, [events, notificationsEnabled, acknowledgedAlerts]);
 
   React.useEffect(() => {
     if (!externalAddTrigger) return;
@@ -254,6 +260,22 @@ export default function CalendarSection({
     return base;
   }, [enrichedEvents, selectedDay, viewYear, viewMonth, filterType]);
 
+  const totalPages = Math.max(1, Math.ceil(visibleEvents.length / CALENDAR_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    setPage(1);
+  }, [selectedDay, filterType, viewYear, viewMonth]);
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  const paginatedEvents = useMemo(() => {
+    const start = (safePage - 1) * CALENDAR_PAGE_SIZE;
+    return visibleEvents.slice(start, start + CALENDAR_PAGE_SIZE);
+  }, [visibleEvents, safePage]);
+
   // Live preview in Add/Edit Modal
   const liveDraft = useMemo(() => {
     const dNum = dayInput.trim() ? Number(dayInput.trim()) : null;
@@ -350,22 +372,48 @@ export default function CalendarSection({
     ]);
   }
 
-  async function handleTestAlert() {
-    hapticTap('medium');
-    const res = await sendTestReminderNotification();
+  async function runTestResult(res, successMsg) {
     if (res?.ok) {
       hapticNotify('success');
-      onShowToast && onShowToast('Notification sent — check your top status bar!');
+      onShowToast && onShowToast(successMsg);
+      setTimeout(() => {
+        getScheduledEventAlertsSummary().then((list) => setQueuedCount(list.length));
+      }, 400);
     } else {
       Alert.alert(
         'Allow Notifications',
-        `${res?.error || 'Could not display notification.'}\n\nTap "Open Settings" → Notifications → toggle ON.`,
+        `${res?.error || 'Could not display notification.'}\n\nTap "Open Settings" → Notifications → toggle ON (and allow Alarms & Reminders on Android 12+).`,
         [
           { text: 'Cancel', style: 'cancel' },
           { text: 'Open Settings', onPress: () => Linking.openSettings().catch(() => {}) }
         ]
       );
     }
+  }
+
+  function handleTestAlert() {
+    hapticTap('medium');
+    Alert.alert(
+      'Test Calendar Alarm',
+      'Choose how you want to test notifications:',
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Instant Beep',
+          onPress: async () => {
+            const res = await sendTestReminderNotification();
+            runTestResult(res, 'Instant notification sent — check your status bar!');
+          }
+        },
+        {
+          text: '10s Closed-App Test',
+          onPress: async () => {
+            const res = await sendScheduledTestNotification(10);
+            runTestResult(res, 'Alarm set for 10s — close the app now to test!');
+          }
+        }
+      ]
+    );
   }
 
   async function handleShareEvent(ev) {
@@ -392,6 +440,7 @@ export default function CalendarSection({
   return (
     <View style={styles.root}>
       <ScrollView
+        ref={scrollRef}
         style={styles.scroll}
         contentContainerStyle={styles.content}
         showsVerticalScrollIndicator={false}
@@ -635,7 +684,7 @@ export default function CalendarSection({
           </View>
         ) : (
           <View style={{ gap: 10 }}>
-            {visibleEvents.map((ev) => (
+            {paginatedEvents.map((ev) => (
               <TouchableOpacity
                 key={ev.id}
                 activeOpacity={0.8}
@@ -714,6 +763,17 @@ export default function CalendarSection({
                 </View>
               </TouchableOpacity>
             ))}
+
+            <PaginationBar
+              currentPage={safePage}
+              totalItems={visibleEvents.length}
+              pageSize={CALENDAR_PAGE_SIZE}
+              itemLabel="dates"
+              onPageChange={(nextPage) => {
+                setPage(nextPage);
+                scrollRef.current?.scrollTo?.({ y: 0, animated: true });
+              }}
+            />
           </View>
         )}
       </ScrollView>

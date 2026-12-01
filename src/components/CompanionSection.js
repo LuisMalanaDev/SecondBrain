@@ -64,6 +64,8 @@ export default function CompanionSection({
   items = [],
   expenses = [],
   events = [],
+  savingsGoals = [],
+  savingsEntries = [],
   hasPin = false,
   companionState,
   onNurtureDaily,
@@ -83,10 +85,12 @@ export default function CompanionSection({
         items,
         expenses,
         events,
+        savingsGoals,
+        savingsEntries,
         hasPin,
         companionState
       }),
-    [items, expenses, events, hasPin, companionState]
+    [items, expenses, events, savingsGoals, savingsEntries, hasPin, companionState]
   );
 
   // Calm continuous orbital motion

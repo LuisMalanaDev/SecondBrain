@@ -176,6 +176,7 @@ export function filterItems(items, { query = '', category = 'NOTE' }) {
       } else if (
         category !== 'HOME' &&
         category !== 'EXPENSES' &&
+        category !== 'SAVINGS' &&
         category !== 'ANALYTICS' &&
         category !== 'CALENDAR'
       ) {

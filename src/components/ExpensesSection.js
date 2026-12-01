@@ -2,7 +2,7 @@
 // src/components/ExpensesSection.js — Cash & Expense Tracker with Date Filters
 // ============================================================================
 
-import React, { useState, useEffect, useMemo } from 'react';
+import React, { useState, useEffect, useMemo, useRef } from 'react';
 import {
   Modal,
   View,
@@ -32,6 +32,9 @@ import {
   hapticNotify
 } from '../utils/helpers';
 import DatePickerModal from './DatePickerModal';
+import PaginationBar from './PaginationBar';
+
+const EXPENSES_PAGE_SIZE = 12;
 
 const EXPENSE_CATEGORIES = ['Transpo', 'Food', 'Bills', 'Load', 'Shopping', 'Other'];
 const CASH_PRESETS = [100, 500, 1000, 2000, 5000];
@@ -66,6 +69,8 @@ export default function ExpensesSection({
   const [customFilterDate, setCustomFilterDate] = useState(toLocalDateKey(new Date()));
   const [filterCalendarOpen, setFilterCalendarOpen] = useState(false);
   const [kindFilter, setKindFilter] = useState('ALL');
+  const [page, setPage] = useState(1);
+  const listRef = useRef(null);
 
   const [modalVisible, setModalVisible] = useState(false);
   const [kind, setKind] = useState('EXPENSE');
@@ -105,6 +110,22 @@ export default function ExpensesSection({
     () => computeExpenseStats(filteredExpenses),
     [filteredExpenses]
   );
+
+  const totalPages = Math.max(1, Math.ceil(filteredExpenses.length / EXPENSES_PAGE_SIZE));
+  const safePage = Math.min(page, totalPages);
+
+  useEffect(() => {
+    setPage(1);
+  }, [dateFilter, kindFilter, customFilterDate]);
+
+  useEffect(() => {
+    if (page > totalPages) setPage(totalPages);
+  }, [page, totalPages]);
+
+  const paginatedExpenses = useMemo(() => {
+    const start = (safePage - 1) * EXPENSES_PAGE_SIZE;
+    return filteredExpenses.slice(start, start + EXPENSES_PAGE_SIZE);
+  }, [filteredExpenses, safePage]);
 
   const dayTotals = useMemo(() => {
     const map = {};
@@ -219,10 +240,23 @@ export default function ExpensesSection({
   return (
     <View style={styles.container}>
       <FlatList
-        data={filteredExpenses}
+        ref={listRef}
+        data={paginatedExpenses}
         keyExtractor={(item) => item.id}
         showsVerticalScrollIndicator={false}
         contentContainerStyle={styles.listContent}
+        ListFooterComponent={
+          <PaginationBar
+            currentPage={safePage}
+            totalItems={filteredExpenses.length}
+            pageSize={EXPENSES_PAGE_SIZE}
+            itemLabel="records"
+            onPageChange={(nextPage) => {
+              setPage(nextPage);
+              listRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+            }}
+          />
+        }
         ListHeaderComponent={
           <>
             <View style={styles.balanceCard}>
@@ -390,7 +424,7 @@ export default function ExpensesSection({
           const isCashIn = item.kind === 'CASH_IN';
           const itemDayKey = toLocalDateKey(item.createdAt);
           const prevDayKey =
-            index > 0 ? toLocalDateKey(filteredExpenses[index - 1]?.createdAt) : null;
+            index > 0 ? toLocalDateKey(paginatedExpenses[index - 1]?.createdAt) : null;
           const showDayHeader = index === 0 || itemDayKey !== prevDayKey;
           const dayInfo = dayTotals[itemDayKey] || { cashIn: 0, spent: 0 };
           const dayLabel =

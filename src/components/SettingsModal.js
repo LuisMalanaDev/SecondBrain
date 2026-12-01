@@ -37,6 +37,8 @@ export default function SettingsModal({
   items = [],
   expenses = [],
   events = [],
+  savingsGoals = [],
+  savingsEntries = [],
   onRestoreBackup,
   onClearAllItems,
   onShowToast
@@ -94,7 +96,7 @@ export default function SettingsModal({
   async function handleExportFile() {
     hapticTap('medium');
     try {
-      await exportVaultBackupFile(items, expenses, events);
+      await exportVaultBackupFile(items, expenses, events, savingsGoals, savingsEntries);
       onShowToast && onShowToast('Backup file ready');
     } catch (e) {
       Alert.alert('Export Error', e?.message || 'Could not share backup file.');
@@ -118,14 +120,18 @@ export default function SettingsModal({
       const payload = JSON.stringify(
         {
           app: 'SecondBrainVault',
-          version: 4,
+          version: 5,
           exportedAt: new Date().toISOString(),
           itemCount: items.length,
           expenseCount: expenses.length,
           eventCount: events.length,
+          savingsGoalCount: savingsGoals.length,
+          savingsEntryCount: savingsEntries.length,
           items,
           expenses,
-          events
+          events,
+          savingsGoals,
+          savingsEntries
         },
         null,
         2
@@ -148,18 +154,31 @@ export default function SettingsModal({
       const cleanItems = parsed.items.filter((i) => i.type !== 'SNIPPET');
       const restoredExpenses = Array.isArray(parsed.expenses) ? parsed.expenses : [];
       const restoredEvents = Array.isArray(parsed.events) ? parsed.events : [];
+      const restoredSavingsGoals = Array.isArray(parsed.savingsGoals) ? parsed.savingsGoals : [];
+      const restoredSavingsEntries = Array.isArray(parsed.savingsEntries)
+        ? parsed.savingsEntries
+        : [];
       Alert.alert(
         'Confirm Restore',
         `Found ${cleanItems.length} vault items${
           restoredExpenses.length ? `, ${restoredExpenses.length} expenses` : ''
-        }${restoredEvents.length ? `, and ${restoredEvents.length} calendar dates` : ''}. Replace current data?`,
+        }${restoredEvents.length ? `, ${restoredEvents.length} calendar dates` : ''}${
+          restoredSavingsGoals.length ? `, and ${restoredSavingsGoals.length} savings goals` : ''
+        }. Replace current data?`,
         [
           { text: 'Cancel', style: 'cancel' },
           {
             text: 'Restore',
             style: 'destructive',
             onPress: () => {
-              onRestoreBackup && onRestoreBackup(cleanItems, restoredExpenses, restoredEvents);
+              onRestoreBackup &&
+                onRestoreBackup(
+                  cleanItems,
+                  restoredExpenses,
+                  restoredEvents,
+                  restoredSavingsGoals,
+                  restoredSavingsEntries
+                );
               setShowPasteImport(false);
               setImportText('');
               setImportError('');
@@ -400,7 +419,7 @@ export default function SettingsModal({
                 <View style={{ flex: 1 }}>
                   <Text style={styles.actionTitle}>Export Backup File (.json)</Text>
                   <Text style={styles.actionSub}>
-                    Save or share {items.length} items & {expenses.length} expenses
+                    Save or share {items.length} items, {expenses.length} expenses & {savingsGoals.length} goals
                   </Text>
                 </View>
                 <Feather name="chevron-right" size={16} color={colors.textMuted} />

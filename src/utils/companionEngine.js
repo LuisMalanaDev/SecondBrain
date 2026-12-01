@@ -32,6 +32,8 @@ export function computeCompanionProgress({
   items = [],
   expenses = [],
   events = [],
+  savingsGoals = [],
+  savingsEntries = [],
   hasPin = false,
   companionState = DEFAULT_COMPANION_STATE,
   now = new Date()
@@ -67,6 +69,7 @@ export function computeCompanionProgress({
   // Compute XP per Vault Section
   const expensesXp =
     expenses.length * 12 + (expenses.length > 0 && expenseStats.balance > 0 ? 15 : 0);
+  const savingsXp = savingsGoals.length * 15 + savingsEntries.length * 10;
   const calendarBaseXp = events.length * 25 + (hasTodayCelebration ? 35 : 0);
   const tasksXp = doneTasks * 12 + checklists.length * 6;
   const notesXp = notes.length * 15 + photoCount * 10;
@@ -78,6 +81,7 @@ export function computeCompanionProgress({
 
   const rawXp =
     expensesXp +
+    savingsXp +
     calendarBaseXp +
     tasksXp +
     notesXp +
@@ -178,6 +182,16 @@ export function computeCompanionProgress({
         expenses.length > 0
           ? `${expenses.length} entries${expenseStats.balance > 0 ? ' • +Cash' : ''}`
           : 'Log cash or expense'
+    },
+    {
+      id: 'SAVINGS',
+      label: 'Savings Goals',
+      icon: 'target',
+      xp: savingsXp,
+      detail:
+        savingsGoals.length > 0
+          ? `${savingsGoals.length} goals • ${savingsEntries.length} deposits`
+          : 'Start a solo or couple goal'
     },
     {
       id: 'CALENDAR',

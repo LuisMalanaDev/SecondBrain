@@ -4,7 +4,7 @@
 // Tasks, Links & Pinned Vault Insights
 // ============================================================================
 
-import React, { useState, useMemo } from 'react';
+import React, { useState, useMemo, useEffect } from 'react';
 import {
   View,
   Text,
@@ -27,6 +27,10 @@ import {
   hapticTap
 } from '../utils/helpers';
 import DatePickerModal from './DatePickerModal';
+import PaginationBar from './PaginationBar';
+import { computeOverallSavingsStats } from '../utils/savingsSync';
+
+const TOP_EXPENSES_PAGE_SIZE = 5;
 
 const PERIODS = [
   { id: '7D', label: '7 Days' },
@@ -41,6 +45,8 @@ export default function AnalyticsSection({
   items = [],
   expenses = [],
   events = [],
+  savingsGoals = [],
+  savingsEntries = [],
   stats,
   onSelectSection
 }) {
@@ -53,6 +59,7 @@ export default function AnalyticsSection({
   const [customDateKey, setCustomDateKey] = useState(todayKey);
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [selectedDayKey, setSelectedDayKey] = useState(todayKey);
+  const [topExpPage, setTopExpPage] = useState(1);
 
   const markedDateKeys = useMemo(
     () =>
@@ -154,9 +161,29 @@ export default function AnalyticsSection({
   const topExpenses = useMemo(() => {
     return [...periodExpenses]
       .filter((e) => e.kind !== 'CASH_IN')
-      .sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0))
-      .slice(0, 5);
+      .sort((a, b) => (Number(b.amount) || 0) - (Number(a.amount) || 0));
   }, [periodExpenses]);
+
+  const topExpTotalPages = Math.max(1, Math.ceil(topExpenses.length / TOP_EXPENSES_PAGE_SIZE));
+  const safeTopExpPage = Math.min(topExpPage, topExpTotalPages);
+
+  useEffect(() => {
+    setTopExpPage(1);
+  }, [period, customDateKey, scope]);
+
+  useEffect(() => {
+    if (topExpPage > topExpTotalPages) setTopExpPage(topExpTotalPages);
+  }, [topExpPage, topExpTotalPages]);
+
+  const paginatedTopExpenses = useMemo(() => {
+    const start = (safeTopExpPage - 1) * TOP_EXPENSES_PAGE_SIZE;
+    return topExpenses.slice(start, start + TOP_EXPENSES_PAGE_SIZE);
+  }, [topExpenses, safeTopExpPage]);
+
+  const savingsSummary = useMemo(
+    () => computeOverallSavingsStats(savingsGoals, savingsEntries),
+    [savingsGoals, savingsEntries]
+  );
 
   // ---------------- CALENDAR ANALYTICS ----------------
   const calendarStats = useMemo(() => {
@@ -241,10 +268,11 @@ export default function AnalyticsSection({
       .slice(0, 4);
 
     // Total records across the entire app
-    const totalAllRecords = items.length + expenses.length + events.length;
+    const totalAllRecords = items.length + expenses.length + events.length + savingsGoals.length;
     const shareRows = [
       { id: 'NOTE', label: 'Notes', count: notesList.length, icon: 'file-text' },
       { id: 'EXPENSES', label: 'Expenses', count: expenses.length, icon: 'credit-card' },
+      { id: 'SAVINGS', label: 'Savings', count: savingsGoals.length, icon: 'target' },
       { id: 'CALENDAR', label: 'Calendar', count: events.length, icon: 'calendar' },
       { id: 'CHECKLIST', label: 'Tasks', count: taskLists.length, icon: 'check-square' },
       { id: 'PASSWORD', label: 'Passwords', count: passList.length, icon: 'lock' },
@@ -270,7 +298,7 @@ export default function AnalyticsSection({
       totalAllRecords,
       shareRows
     };
-  }, [items, expenses.length, events.length, colors, period, todayKey, customDateKey]);
+  }, [items, expenses.length, events.length, savingsGoals.length, colors, period, todayKey, customDateKey]);
 
   const taskPct =
     stats.tasksTotal > 0 ? Math.round((stats.tasksDone / stats.tasksTotal) * 100) : 0;
@@ -507,28 +535,99 @@ export default function AnalyticsSection({
 
             {topExpenses.length > 0 && (
               <View style={styles.card}>
-                <Text style={styles.cardTitle}>TOP EXPENSES</Text>
+                <Text style={styles.cardTitle}>TOP EXPENSES ({topExpenses.length})</Text>
                 <View style={{ marginTop: 8 }}>
-                  {topExpenses.map((exp, idx) => (
-                    <View
-                      key={exp.id}
-                      style={[styles.topRow, idx > 0 && styles.topRowBorder]}
-                    >
-                      <Text style={styles.topRank}>{idx + 1}</Text>
-                      <View style={{ flex: 1 }}>
-                        <Text style={styles.topTitle} numberOfLines={1}>
-                          {exp.title}
-                        </Text>
-                        <Text style={styles.topMeta}>
-                          {exp.category || 'Expense'} • {formatShortDate(exp.createdAt)}
-                        </Text>
+                  {paginatedTopExpenses.map((exp, idx) => {
+                    const rank = (safeTopExpPage - 1) * TOP_EXPENSES_PAGE_SIZE + idx + 1;
+                    return (
+                      <View
+                        key={exp.id}
+                        style={[styles.topRow, idx > 0 && styles.topRowBorder]}
+                      >
+                        <Text style={styles.topRank}>{rank}</Text>
+                        <View style={{ flex: 1 }}>
+                          <Text style={styles.topTitle} numberOfLines={1}>
+                            {exp.title}
+                          </Text>
+                          <Text style={styles.topMeta}>
+                            {exp.category || 'Expense'} • {formatShortDate(exp.createdAt)}
+                          </Text>
+                        </View>
+                        <Text style={styles.topAmt}>-{formatPeso(exp.amount)}</Text>
                       </View>
-                      <Text style={styles.topAmt}>-{formatPeso(exp.amount)}</Text>
-                    </View>
-                  ))}
+                    );
+                  })}
                 </View>
+                <PaginationBar
+                  currentPage={safeTopExpPage}
+                  totalItems={topExpenses.length}
+                  pageSize={TOP_EXPENSES_PAGE_SIZE}
+                  itemLabel="expenses"
+                  compact={true}
+                  onPageChange={setTopExpPage}
+                />
               </View>
             )}
+
+            {/* SAVINGS & ALKANSYA SUMMARY */}
+            <View style={styles.card}>
+              <View style={styles.cardHeader}>
+                <Text style={styles.cardTitle}>SAVINGS (ALKANSYA & GOALS)</Text>
+                <TouchableOpacity onPress={() => onSelectSection('SAVINGS')} hitSlop={8}>
+                  <Text style={styles.cardLink}>Open Savings ›</Text>
+                </TouchableOpacity>
+              </View>
+              {savingsSummary.goalCount === 0 && savingsSummary.alkansyaCount === 0 ? (
+                <Text style={styles.emptySmall}>
+                  No savings yet. Drop money into your Alkansya or start a Solo / Save Together goal.
+                </Text>
+              ) : (
+                <>
+                  <View style={styles.catRowTop}>
+                    <Text style={styles.catName}>Total Savings (Alkansya + Goals)</Text>
+                    <Text style={[styles.catAmount, { color: colors.success }]}>
+                      {formatPeso(savingsSummary.totalSaved)}
+                    </Text>
+                  </View>
+                  {savingsSummary.goalCount > 0 && (
+                    <>
+                      <View style={[styles.catRowTop, { marginTop: 6 }]}>
+                        <Text style={styles.catName}>
+                          Goals ({savingsSummary.completedGoals}/{savingsSummary.goalCount} reached)
+                        </Text>
+                        <Text style={styles.catAmount}>
+                          {formatPeso(savingsSummary.goalsSaved)} / {formatPeso(savingsSummary.totalTarget)} ({savingsSummary.overallPct}%)
+                        </Text>
+                      </View>
+                      <View style={[styles.catBarTrack, { marginBottom: 10 }]}>
+                        <View
+                          style={[
+                            styles.catBarFill,
+                            { width: `${savingsSummary.overallPct}%` }
+                          ]}
+                        />
+                      </View>
+                    </>
+                  )}
+                  <View style={[styles.vaultStatsGrid, savingsSummary.goalCount === 0 && { marginTop: 8 }]}>
+                    <View style={styles.vaultChip}>
+                      <Feather name="archive" size={12} color={colors.textSecondary} />
+                      <Text style={styles.vaultChipText}>
+                        Alkansya: {formatPeso(savingsSummary.alkansyaSaved)}
+                      </Text>
+                    </View>
+                    <View style={styles.vaultChip}>
+                      <Feather name="user" size={12} color={colors.textSecondary} />
+                      <Text style={styles.vaultChipText}>{savingsSummary.soloCount} Solo</Text>
+                    </View>
+                    <View style={styles.vaultChip}>
+                      <Feather name="users" size={12} color={colors.textSecondary} />
+                      <Text style={styles.vaultChipText}>{savingsSummary.togetherCount} Together</Text>
+                    </View>
+                  </View>
+                </>
+              )}
+            </View>
           </>
         )}
 

@@ -90,6 +90,34 @@ async function getDb() {
           key TEXT PRIMARY KEY NOT NULL,
           value TEXT
         );
+
+        CREATE TABLE IF NOT EXISTS vault_savings_goals (
+          id TEXT PRIMARY KEY NOT NULL,
+          title TEXT NOT NULL,
+          targetAmount REAL NOT NULL DEFAULT 0,
+          targetDate TEXT,
+          category TEXT,
+          mode TEXT NOT NULL DEFAULT 'SOLO',
+          myRole TEXT NOT NULL DEFAULT 'OWNER',
+          ownerName TEXT,
+          partnerName TEXT,
+          note TEXT,
+          createdAt TEXT NOT NULL,
+          updatedAt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_savings_goals_updated ON vault_savings_goals(updatedAt DESC);
+
+        CREATE TABLE IF NOT EXISTS vault_savings_entries (
+          id TEXT PRIMARY KEY NOT NULL,
+          goalId TEXT NOT NULL,
+          kind TEXT NOT NULL DEFAULT 'DEPOSIT',
+          amount REAL NOT NULL DEFAULT 0,
+          byRole TEXT NOT NULL DEFAULT 'OWNER',
+          byName TEXT,
+          note TEXT,
+          createdAt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_savings_entries_goal ON vault_savings_entries(goalId, createdAt DESC);
       `);
       try {
         await db.execAsync("ALTER TABLE vault_events ADD COLUMN notifyTime TEXT DEFAULT '09:00';");
@@ -154,6 +182,36 @@ function rowToEvent(row) {
     note: row.note || '',
     createdAt: row.createdAt || '',
     updatedAt: row.updatedAt || ''
+  };
+}
+
+function rowToSavingsGoal(row) {
+  return {
+    id: row.id,
+    title: row.title || '',
+    targetAmount: Number(row.targetAmount || 0),
+    targetDate: row.targetDate || null,
+    category: row.category || 'Wishlist',
+    mode: row.mode === 'TOGETHER' ? 'TOGETHER' : 'SOLO',
+    myRole: row.myRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+    ownerName: row.ownerName || 'Me',
+    partnerName: row.partnerName || 'Partner',
+    note: row.note || '',
+    createdAt: row.createdAt || '',
+    updatedAt: row.updatedAt || ''
+  };
+}
+
+function rowToSavingsEntry(row) {
+  return {
+    id: row.id,
+    goalId: row.goalId,
+    kind: row.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+    amount: Number(row.amount || 0),
+    byRole: row.byRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+    byName: row.byName || '',
+    note: row.note || '',
+    createdAt: row.createdAt || ''
   };
 }
 
@@ -226,10 +284,22 @@ export async function loadVaultState() {
     const db = await getDb();
     await migrateLegacyAsyncStorageIfNeeded(db);
 
-    const [rows, expenseRows, eventRows, metaSettings, metaAck, metaCompanion, pinCode] = await Promise.all([
+    const [
+      rows,
+      expenseRows,
+      eventRows,
+      savingsGoalRows,
+      savingsEntryRows,
+      metaSettings,
+      metaAck,
+      metaCompanion,
+      pinCode
+    ] = await Promise.all([
       db.getAllAsync('SELECT * FROM vault_items ORDER BY isPinned DESC, updatedAt DESC'),
       db.getAllAsync('SELECT * FROM vault_expenses ORDER BY createdAt DESC'),
       db.getAllAsync('SELECT * FROM vault_events ORDER BY updatedAt DESC'),
+      db.getAllAsync('SELECT * FROM vault_savings_goals ORDER BY updatedAt DESC'),
+      db.getAllAsync('SELECT * FROM vault_savings_entries ORDER BY createdAt DESC'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'settings'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'acknowledged_alerts'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'companion_state'),
@@ -239,6 +309,8 @@ export async function loadVaultState() {
     const items = (rows || []).map(rowToItem);
     const expenses = (expenseRows || []).map(rowToExpense);
     const events = (eventRows || []).map(rowToEvent);
+    const savingsGoals = (savingsGoalRows || []).map(rowToSavingsGoal);
+    const savingsEntries = (savingsEntryRows || []).map(rowToSavingsEntry);
 
     let settings = { ...DEFAULT_SETTINGS };
     if (metaSettings?.value) {
@@ -276,12 +348,24 @@ export async function loadVaultState() {
       } catch (e) {}
     }
 
-    return { items, expenses, events, acknowledgedAlerts, companionState, pinCode, settings };
+    return {
+      items,
+      expenses,
+      events,
+      savingsGoals,
+      savingsEntries,
+      acknowledgedAlerts,
+      companionState,
+      pinCode,
+      settings
+    };
   } catch (e) {
     return {
       items: [],
       expenses: [],
       events: [],
+      savingsGoals: [],
+      savingsEntries: [],
       acknowledgedAlerts: {},
       companionState: null,
       pinCode: null,
@@ -485,6 +569,151 @@ export async function clearAllVaultEvents() {
   } catch (e) {}
 }
 
+// ============================================================================
+// Savings Goals & Save Together SQLite CRUD
+// ============================================================================
+
+export async function upsertSavingsGoal(goal) {
+  try {
+    const db = await getDb();
+    const ts = new Date().toISOString();
+    await db.runAsync(
+      `INSERT OR REPLACE INTO vault_savings_goals (
+        id, title, targetAmount, targetDate, category, mode, myRole,
+        ownerName, partnerName, note, createdAt, updatedAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      goal.id,
+      goal.title || '',
+      Number(goal.targetAmount || 0),
+      goal.targetDate || null,
+      goal.category || 'Wishlist',
+      goal.mode === 'TOGETHER' ? 'TOGETHER' : 'SOLO',
+      goal.myRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+      goal.ownerName || 'Me',
+      goal.partnerName || 'Partner',
+      goal.note || '',
+      goal.createdAt || ts,
+      goal.updatedAt || ts
+    );
+  } catch (e) {}
+}
+
+export async function deleteSavingsGoalById(id) {
+  try {
+    const db = await getDb();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM vault_savings_entries WHERE goalId = ?', id);
+      await db.runAsync('DELETE FROM vault_savings_goals WHERE id = ?', id);
+    });
+  } catch (e) {}
+}
+
+export async function addSavingsEntry(entry) {
+  try {
+    const db = await getDb();
+    await db.runAsync(
+      `INSERT OR REPLACE INTO vault_savings_entries (
+        id, goalId, kind, amount, byRole, byName, note, createdAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+      entry.id,
+      entry.goalId,
+      entry.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+      Number(entry.amount || 0),
+      entry.byRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+      entry.byName || '',
+      entry.note || '',
+      entry.createdAt || new Date().toISOString()
+    );
+  } catch (e) {}
+}
+
+export async function addSavingsEntriesBatch(entries = []) {
+  if (!Array.isArray(entries) || entries.length === 0) return;
+  try {
+    const db = await getDb();
+    await db.withTransactionAsync(async () => {
+      for (const entry of entries) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO vault_savings_entries (
+            id, goalId, kind, amount, byRole, byName, note, createdAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          entry.id,
+          entry.goalId,
+          entry.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+          Number(entry.amount || 0),
+          entry.byRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+          entry.byName || '',
+          entry.note || '',
+          entry.createdAt || new Date().toISOString()
+        );
+      }
+    });
+  } catch (e) {}
+}
+
+export async function deleteSavingsEntryById(id) {
+  try {
+    const db = await getDb();
+    await db.runAsync('DELETE FROM vault_savings_entries WHERE id = ?', id);
+  } catch (e) {}
+}
+
+export async function replaceAllSavings(goals = [], entries = []) {
+  try {
+    const db = await getDb();
+    const ts = new Date().toISOString();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM vault_savings_entries');
+      await db.runAsync('DELETE FROM vault_savings_goals');
+      for (const g of goals) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO vault_savings_goals (
+            id, title, targetAmount, targetDate, category, mode, myRole,
+            ownerName, partnerName, note, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          g.id,
+          g.title || '',
+          Number(g.targetAmount || 0),
+          g.targetDate || null,
+          g.category || 'Wishlist',
+          g.mode === 'TOGETHER' ? 'TOGETHER' : 'SOLO',
+          g.myRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+          g.ownerName || 'Me',
+          g.partnerName || 'Partner',
+          g.note || '',
+          g.createdAt || ts,
+          g.updatedAt || ts
+        );
+      }
+      for (const e of entries) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO vault_savings_entries (
+            id, goalId, kind, amount, byRole, byName, note, createdAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          e.id,
+          e.goalId,
+          e.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+          Number(e.amount || 0),
+          e.byRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+          e.byName || '',
+          e.note || '',
+          e.createdAt || ts
+        );
+      }
+    });
+  } catch (e) {}
+}
+
+export async function clearAllSavings() {
+  try {
+    const db = await getDb();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM vault_savings_entries');
+      await db.runAsync('DELETE FROM vault_savings_goals');
+    });
+  } catch (e) {}
+}
+
 export async function saveAcknowledgedAlerts(acknowledgedAlerts = {}) {
   try {
     const db = await getDb();
@@ -576,20 +805,30 @@ export function clearAllMediaFiles() {
 // File Export / Import (JSON Backup File via Share Sheet & Document Picker)
 // ============================================================================
 
-export async function exportVaultBackupFile(items = [], expenses = [], events = []) {
+export async function exportVaultBackupFile(
+  items = [],
+  expenses = [],
+  events = [],
+  savingsGoals = [],
+  savingsEntries = []
+) {
   const dateTag = new Date().toISOString().slice(0, 10);
   const fileName = `SecondBrainVault_${dateTag}.json`;
   const payload = JSON.stringify(
     {
       app: 'SecondBrainVault',
-      version: 4,
+      version: 5,
       exportedAt: new Date().toISOString(),
       itemCount: items.length,
       expenseCount: expenses.length,
       eventCount: events.length,
+      savingsGoalCount: savingsGoals.length,
+      savingsEntryCount: savingsEntries.length,
       items,
       expenses,
-      events
+      events,
+      savingsGoals,
+      savingsEntries
     },
     null,
     2

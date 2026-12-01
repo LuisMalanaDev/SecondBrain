@@ -15,7 +15,8 @@ import {
   Platform,
   Animated,
   AppState,
-  Share
+  Share,
+  Linking
 } from 'react-native';
 import { SafeAreaProvider, SafeAreaView } from 'react-native-safe-area-context';
 import { StatusBar } from 'expo-status-bar';
@@ -37,6 +38,13 @@ import {
   deleteVaultEventById,
   replaceAllVaultEvents,
   clearAllVaultEvents,
+  upsertSavingsGoal,
+  deleteSavingsGoalById,
+  addSavingsEntry,
+  addSavingsEntriesBatch,
+  deleteSavingsEntryById,
+  replaceAllSavings,
+  clearAllSavings,
   saveAcknowledgedAlerts,
   saveCompanionState,
   deleteMediaFile,
@@ -61,6 +69,10 @@ import {
   computeCompanionProgress
 } from './src/utils/companionEngine';
 import {
+  computeOverallSavingsStats,
+  extractSavingsTokenString
+} from './src/utils/savingsSync';
+import {
   configureNotifications,
   syncEventNotifications,
   dismissTrayNotifications
@@ -69,6 +81,7 @@ import {
 import SectionDropdown from './src/components/SectionDropdown';
 import HomeSection from './src/components/HomeSection';
 import ExpensesSection from './src/components/ExpensesSection';
+import SavingsSection from './src/components/SavingsSection';
 import AnalyticsSection from './src/components/AnalyticsSection';
 import CalendarSection from './src/components/CalendarSection';
 import CompanionSection from './src/components/CompanionSection';
@@ -77,11 +90,16 @@ import QuickCaptureModal from './src/components/QuickCaptureModal';
 import PinLockModal from './src/components/PinLockModal';
 import SettingsModal from './src/components/SettingsModal';
 import ItemDetailModal from './src/components/ItemDetailModal';
+import PaginationBar from './src/components/PaginationBar';
+
+const VAULT_PAGE_SIZE = 8;
 
 export default function App() {
   const [items, setItems] = useState([]);
   const [expenses, setExpenses] = useState([]);
   const [events, setEvents] = useState([]);
+  const [savingsGoals, setSavingsGoals] = useState([]);
+  const [savingsEntries, setSavingsEntries] = useState([]);
   const [acknowledgedAlerts, setAcknowledgedAlerts] = useState({});
   const [companionState, setCompanionState] = useState(DEFAULT_COMPANION_STATE);
   const [pinCode, setPinCode] = useState(null);
@@ -106,6 +124,8 @@ export default function App() {
       setItems(cleanItems);
       setExpenses(state.expenses || []);
       setEvents(state.events || []);
+      setSavingsGoals(state.savingsGoals || []);
+      setSavingsEntries(state.savingsEntries || []);
       setAcknowledgedAlerts(state.acknowledgedAlerts || {});
       setCompanionState({
         ...DEFAULT_COMPANION_STATE,
@@ -131,6 +151,10 @@ export default function App() {
           setExpenses={setExpenses}
           events={events}
           setEvents={setEvents}
+          savingsGoals={savingsGoals}
+          setSavingsGoals={setSavingsGoals}
+          savingsEntries={savingsEntries}
+          setSavingsEntries={setSavingsEntries}
           acknowledgedAlerts={acknowledgedAlerts}
           setAcknowledgedAlerts={setAcknowledgedAlerts}
           companionState={companionState}
@@ -155,6 +179,10 @@ function AppShell({
   setExpenses,
   events,
   setEvents,
+  savingsGoals,
+  setSavingsGoals,
+  savingsEntries,
+  setSavingsEntries,
   acknowledgedAlerts,
   setAcknowledgedAlerts,
   companionState,
@@ -175,7 +203,11 @@ function AppShell({
 
   const [activeSection, setActiveSection] = useState('HOME');
   const [searchQuery, setSearchQuery] = useState('');
+  const [vaultPage, setVaultPage] = useState(1);
+  const vaultListRef = useRef(null);
   const [expenseModalTrigger, setExpenseModalTrigger] = useState(null);
+  const [savingsModalTrigger, setSavingsModalTrigger] = useState(null);
+  const [incomingSavingsSync, setIncomingSavingsSync] = useState(null);
   const [calendarModalTrigger, setCalendarModalTrigger] = useState(null);
 
   const [captureVisible, setCaptureVisible] = useState(false);
@@ -266,8 +298,51 @@ function AppShell({
     });
   }, [items, searchQuery, activeSection]);
 
+  const vaultTotalPages = Math.max(1, Math.ceil(filteredList.length / VAULT_PAGE_SIZE));
+  const safeVaultPage = Math.min(vaultPage, vaultTotalPages);
+
+  useEffect(() => {
+    setVaultPage(1);
+  }, [activeSection, searchQuery]);
+
+  useEffect(() => {
+    if (vaultPage > vaultTotalPages) {
+      setVaultPage(vaultTotalPages);
+    }
+  }, [vaultPage, vaultTotalPages]);
+
+  const paginatedVaultList = useMemo(() => {
+    const start = (safeVaultPage - 1) * VAULT_PAGE_SIZE;
+    return filteredList.slice(start, start + VAULT_PAGE_SIZE);
+  }, [filteredList, safeVaultPage]);
+
   const stats = useMemo(() => computeStats(items), [items]);
   const expenseStats = useMemo(() => computeExpenseStats(expenses), [expenses]);
+  const savingsStats = useMemo(
+    () => computeOverallSavingsStats(savingsGoals, savingsEntries),
+    [savingsGoals, savingsEntries]
+  );
+
+  // Handle incoming deep links: secondbrain://savings?sync=SBV1_...
+  useEffect(() => {
+    const handleIncomingUrl = (url) => {
+      if (!url) return;
+      const token = extractSavingsTokenString(url);
+      if (token) {
+        setActiveSection('SAVINGS');
+        setIncomingSavingsSync(token);
+      }
+    };
+
+    Linking.getInitialURL()
+      .then((url) => handleIncomingUrl(url))
+      .catch(() => {});
+
+    const sub = Linking.addEventListener('url', (event) => {
+      handleIncomingUrl(event?.url);
+    });
+    return () => sub.remove();
+  }, []);
 
   const activeDetailItem = useMemo(
     () => (detailItemId ? items.find((i) => i.id === detailItemId) || null : null),
@@ -381,6 +456,96 @@ function AppShell({
     await clearAllExpenses();
     showToast('Expenses reset');
   }, [setExpenses, showToast]);
+
+  const handleSaveSavingsGoal = useCallback(
+    async (savedGoal) => {
+      setSavingsGoals((prev) => {
+        const idx = prev.findIndex((g) => g.id === savedGoal.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = savedGoal;
+          return next;
+        }
+        return [savedGoal, ...prev];
+      });
+      await upsertSavingsGoal(savedGoal);
+      showToast(`Saved goal "${savedGoal.title}"`);
+    },
+    [setSavingsGoals, showToast]
+  );
+
+  const handleDeleteSavingsGoal = useCallback(
+    async (goalId) => {
+      setSavingsGoals((prev) => prev.filter((g) => g.id !== goalId));
+      setSavingsEntries((prev) => prev.filter((e) => e.goalId !== goalId));
+      await deleteSavingsGoalById(goalId);
+      showToast('Savings goal deleted');
+    },
+    [setSavingsGoals, setSavingsEntries, showToast]
+  );
+
+  const handleAddSavingsEntry = useCallback(
+    async (entry, goal) => {
+      setSavingsEntries((prev) => [entry, ...prev]);
+      await addSavingsEntry(entry);
+      if (goal) {
+        const updatedGoal = { ...goal, updatedAt: new Date().toISOString() };
+        delete updatedGoal.stats;
+        setSavingsGoals((prev) =>
+          prev.map((g) => (g.id === updatedGoal.id ? updatedGoal : g))
+        );
+        await upsertSavingsGoal(updatedGoal);
+      }
+      showToast(
+        entry.kind === 'WITHDRAW'
+          ? `Withdrew ₱${entry.amount}${goal ? ` from ${goal.title}` : ' from Alkansya'}`
+          : `Saved ₱${entry.amount} to ${goal?.title || 'Alkansya'}!`
+      );
+    },
+    [setSavingsEntries, setSavingsGoals, showToast]
+  );
+
+  const handleDeleteSavingsEntry = useCallback(
+    async (entryId) => {
+      setSavingsEntries((prev) => prev.filter((e) => e.id !== entryId));
+      await deleteSavingsEntryById(entryId);
+      showToast('Savings entry removed');
+    },
+    [setSavingsEntries, showToast]
+  );
+
+  const handleMergeSharedSavingsGoal = useCallback(
+    async (mergeInfo) => {
+      if (!mergeInfo?.mergedGoal) return;
+      const { isNewGoal, mergedGoal, newEntries, newEntriesCount } = mergeInfo;
+      setSavingsGoals((prev) => {
+        const idx = prev.findIndex((g) => g.id === mergedGoal.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = mergedGoal;
+          return next;
+        }
+        return [mergedGoal, ...prev];
+      });
+      if (Array.isArray(newEntries) && newEntries.length > 0) {
+        setSavingsEntries((prev) => {
+          const existingIds = new Set(prev.map((e) => e.id));
+          const fresh = newEntries.filter((e) => !existingIds.has(e.id));
+          return [...fresh, ...prev];
+        });
+      }
+      await upsertSavingsGoal(mergedGoal);
+      await addSavingsEntriesBatch(newEntries);
+      showToast(
+        isNewGoal
+          ? `Joined "${mergedGoal.title}"!`
+          : newEntriesCount > 0
+          ? `Synced +${newEntriesCount} new ${newEntriesCount === 1 ? 'entry' : 'entries'}!`
+          : `"${mergedGoal.title}" is already up to date`
+      );
+    },
+    [setSavingsGoals, setSavingsEntries, showToast]
+  );
 
   // Keep OS notifications & hourly repeats synced whenever events, alerts, or ack state changes
   useEffect(() => {
@@ -633,7 +798,9 @@ function AppShell({
   const handleRestoreBackup = async (
     restoredItems,
     restoredExpenses = [],
-    restoredEvents = []
+    restoredEvents = [],
+    restoredSavingsGoals = [],
+    restoredSavingsEntries = []
   ) => {
     setItems(restoredItems);
     await replaceAllVaultItems(restoredItems);
@@ -645,12 +812,20 @@ function AppShell({
       setEvents(restoredEvents);
       await replaceAllVaultEvents(restoredEvents);
     }
+    if (Array.isArray(restoredSavingsGoals)) {
+      const safeEntries = Array.isArray(restoredSavingsEntries) ? restoredSavingsEntries : [];
+      setSavingsGoals(restoredSavingsGoals);
+      setSavingsEntries(safeEntries);
+      await replaceAllSavings(restoredSavingsGoals, safeEntries);
+    }
   };
 
   const handleClearAllItems = async () => {
     setItems([]);
     setExpenses([]);
     setEvents([]);
+    setSavingsGoals([]);
+    setSavingsEntries([]);
     setAcknowledgedAlerts({});
     setCompanionState(DEFAULT_COMPANION_STATE);
     setDetailItemId(null);
@@ -658,6 +833,7 @@ function AppShell({
     await replaceAllVaultItems([]);
     await clearAllExpenses();
     await clearAllVaultEvents();
+    await clearAllSavings();
     await saveCompanionState(DEFAULT_COMPANION_STATE);
   };
 
@@ -741,10 +917,12 @@ function AppShell({
         items,
         expenses,
         events,
+        savingsGoals,
+        savingsEntries,
         hasPin: Boolean(pinCode),
         companionState
       }),
-    [items, expenses, events, pinCode, companionState]
+    [items, expenses, events, savingsGoals, savingsEntries, pinCode, companionState]
   );
 
   const openQuickCapture = (type = 'NOTE') => {
@@ -764,6 +942,11 @@ function AppShell({
     if (activeSection === 'EXPENSES') {
       hapticTap('medium');
       setExpenseModalTrigger('EXPENSE');
+      return;
+    }
+    if (activeSection === 'SAVINGS') {
+      hapticTap('medium');
+      setSavingsModalTrigger('SOLO');
       return;
     }
     if (activeSection === 'CALENDAR') {
@@ -804,6 +987,7 @@ function AppShell({
   const isItemSection =
     activeSection !== 'HOME' &&
     activeSection !== 'EXPENSES' &&
+    activeSection !== 'SAVINGS' &&
     activeSection !== 'ANALYTICS' &&
     activeSection !== 'CALENDAR' &&
     activeSection !== 'COMPANION';
@@ -877,6 +1061,7 @@ function AppShell({
             onSelectSection={handleSelectSection}
             stats={stats}
             expenseBalance={expenseStats.balance}
+            savingsTotal={savingsStats.totalSaved}
             eventCount={events.length}
             companionLevel={companionProgress.level}
             compact={true}
@@ -919,6 +1104,9 @@ function AppShell({
           items={items}
           expenses={expenses}
           events={events}
+          savingsGoals={savingsGoals}
+          savingsEntries={savingsEntries}
+          savingsStats={savingsStats}
           acknowledgedAlerts={acknowledgedAlerts}
           onAcknowledgeAlert={handleAcknowledgeAlert}
           stats={stats}
@@ -951,12 +1139,32 @@ function AppShell({
         />
       )}
 
+      {/* SAVINGS & SAVE TOGETHER SECTION */}
+      {activeSection === 'SAVINGS' && (
+        <SavingsSection
+          goals={savingsGoals}
+          entries={savingsEntries}
+          onSaveGoal={handleSaveSavingsGoal}
+          onDeleteGoal={handleDeleteSavingsGoal}
+          onAddEntry={handleAddSavingsEntry}
+          onDeleteEntry={handleDeleteSavingsEntry}
+          onMergeSharedGoal={handleMergeSharedSavingsGoal}
+          externalAddTrigger={savingsModalTrigger}
+          onExternalTriggerHandled={() => setSavingsModalTrigger(null)}
+          incomingSyncToken={incomingSavingsSync}
+          onIncomingSyncHandled={() => setIncomingSavingsSync(null)}
+          onShowToast={showToast}
+        />
+      )}
+
       {/* ANALYTICS SECTION */}
       {activeSection === 'ANALYTICS' && (
         <AnalyticsSection
           items={items}
           expenses={expenses}
           events={events}
+          savingsGoals={savingsGoals}
+          savingsEntries={savingsEntries}
           stats={stats}
           onSelectSection={handleSelectSection}
         />
@@ -984,6 +1192,8 @@ function AppShell({
           items={items}
           expenses={expenses}
           events={events}
+          savingsGoals={savingsGoals}
+          savingsEntries={savingsEntries}
           hasPin={Boolean(pinCode)}
           companionState={companionState}
           onNurtureDaily={handleNurtureCompanion}
@@ -1024,7 +1234,8 @@ function AppShell({
           </View>
 
           <FlatList
-            data={filteredList}
+            ref={vaultListRef}
+            data={paginatedVaultList}
             keyExtractor={(item) => item.id}
             renderItem={({ item }) => (
               <VaultItemCard
@@ -1043,6 +1254,18 @@ function AppShell({
             )}
             contentContainerStyle={styles.listContent}
             showsVerticalScrollIndicator={false}
+            ListFooterComponent={
+              <PaginationBar
+                currentPage={safeVaultPage}
+                totalItems={filteredList.length}
+                pageSize={VAULT_PAGE_SIZE}
+                itemLabel={activeSectionMeta.label.toLowerCase()}
+                onPageChange={(nextPage) => {
+                  setVaultPage(nextPage);
+                  vaultListRef.current?.scrollToOffset?.({ offset: 0, animated: true });
+                }}
+              />
+            }
             ListEmptyComponent={
               <View style={styles.emptyContainer}>
                 <View style={styles.emptyIconBox}>
@@ -1206,6 +1429,8 @@ function AppShell({
         items={items}
         expenses={expenses}
         events={events}
+        savingsGoals={savingsGoals}
+        savingsEntries={savingsEntries}
         onRestoreBackup={handleRestoreBackup}
         onClearAllItems={handleClearAllItems}
         onShowToast={showToast}
