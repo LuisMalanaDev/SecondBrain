@@ -28,7 +28,10 @@ const DEFAULT_SETTINGS = {
   autoLockOnBackground: true,
   autoClearClipboard: true,
   notificationsEnabled: true,
-  themeMode: 'dark'
+  themeMode: 'dark',
+  dailyBudgetLimit: 0,
+  monthlyBudgetLimit: 0,
+  bottomTabs: ['HOME', 'EXPENSES', 'CALENDAR', 'NOTE']
 };
 
 let dbInitPromise = null;
@@ -119,6 +122,21 @@ async function getDb() {
           createdAt TEXT NOT NULL
         );
         CREATE INDEX IF NOT EXISTS idx_savings_entries_goal ON vault_savings_entries(goalId, createdAt DESC);
+
+        CREATE TABLE IF NOT EXISTS vault_debts (
+          id TEXT PRIMARY KEY NOT NULL,
+          direction TEXT NOT NULL DEFAULT 'OWED_TO_ME',
+          personName TEXT NOT NULL,
+          totalAmount REAL NOT NULL DEFAULT 0,
+          paidAmount REAL NOT NULL DEFAULT 0,
+          reason TEXT,
+          dueDate TEXT,
+          payments TEXT,
+          isSettled INTEGER DEFAULT 0,
+          createdAt TEXT NOT NULL,
+          updatedAt TEXT NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_debts_updated ON vault_debts(isSettled ASC, updatedAt DESC);
       `);
       try {
         await db.execAsync("ALTER TABLE vault_events ADD COLUMN notifyTime TEXT DEFAULT '09:00';");
@@ -220,6 +238,26 @@ function rowToSavingsEntry(row) {
   };
 }
 
+function rowToDebt(row) {
+  let payments = [];
+  try {
+    payments = row.payments ? JSON.parse(row.payments) : [];
+  } catch (e) {}
+  return {
+    id: row.id,
+    direction: row.direction === 'I_OWE' ? 'I_OWE' : 'OWED_TO_ME',
+    personName: row.personName || '',
+    totalAmount: Number(row.totalAmount || 0),
+    paidAmount: Number(row.paidAmount || 0),
+    reason: row.reason || '',
+    dueDate: row.dueDate || null,
+    payments: Array.isArray(payments) ? payments : [],
+    isSettled: Boolean(row.isSettled),
+    createdAt: row.createdAt || '',
+    updatedAt: row.updatedAt || ''
+  };
+}
+
 async function getPinFromSecureStore() {
   try {
     const val = await SecureStore.getItemAsync(SECURE_PIN_KEY);
@@ -295,6 +333,7 @@ export async function loadVaultState() {
       eventRows,
       savingsGoalRows,
       savingsEntryRows,
+      debtRows,
       metaSettings,
       metaAck,
       metaCompanion,
@@ -305,6 +344,7 @@ export async function loadVaultState() {
       db.getAllAsync('SELECT * FROM vault_events ORDER BY updatedAt DESC'),
       db.getAllAsync('SELECT * FROM vault_savings_goals ORDER BY updatedAt DESC'),
       db.getAllAsync('SELECT * FROM vault_savings_entries ORDER BY createdAt DESC'),
+      db.getAllAsync('SELECT * FROM vault_debts ORDER BY isSettled ASC, updatedAt DESC'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'settings'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'acknowledged_alerts'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'companion_state'),
@@ -316,6 +356,7 @@ export async function loadVaultState() {
     const events = (eventRows || []).map(rowToEvent);
     const savingsGoals = (savingsGoalRows || []).map(rowToSavingsGoal);
     const savingsEntries = (savingsEntryRows || []).map(rowToSavingsEntry);
+    const debts = (debtRows || []).map(rowToDebt);
 
     let settings = { ...DEFAULT_SETTINGS };
     if (metaSettings?.value) {
@@ -359,6 +400,7 @@ export async function loadVaultState() {
       events,
       savingsGoals,
       savingsEntries,
+      debts,
       acknowledgedAlerts,
       companionState,
       pinCode,
@@ -371,6 +413,7 @@ export async function loadVaultState() {
       events: [],
       savingsGoals: [],
       savingsEntries: [],
+      debts: [],
       acknowledgedAlerts: {},
       companionState: null,
       pinCode: null,
@@ -747,6 +790,77 @@ export async function clearAllSavings() {
   } catch (e) {}
 }
 
+// ============================================================================
+// Utang / IOU Split Tracker SQLite CRUD
+// ============================================================================
+
+export async function upsertDebt(debt) {
+  try {
+    const db = await getDb();
+    const ts = new Date().toISOString();
+    await db.runAsync(
+      `INSERT OR REPLACE INTO vault_debts (
+        id, direction, personName, totalAmount, paidAmount, reason, dueDate,
+        payments, isSettled, createdAt, updatedAt
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      debt.id,
+      debt.direction === 'I_OWE' ? 'I_OWE' : 'OWED_TO_ME',
+      debt.personName || '',
+      Number(debt.totalAmount || 0),
+      Number(debt.paidAmount || 0),
+      debt.reason || '',
+      debt.dueDate || null,
+      JSON.stringify(debt.payments || []),
+      debt.isSettled ? 1 : 0,
+      debt.createdAt || ts,
+      debt.updatedAt || ts
+    );
+  } catch (e) {}
+}
+
+export async function deleteDebtById(id) {
+  try {
+    const db = await getDb();
+    await db.runAsync('DELETE FROM vault_debts WHERE id = ?', id);
+  } catch (e) {}
+}
+
+export async function replaceAllDebts(debts = []) {
+  try {
+    const db = await getDb();
+    const ts = new Date().toISOString();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM vault_debts');
+      for (const d of debts) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO vault_debts (
+            id, direction, personName, totalAmount, paidAmount, reason, dueDate,
+            payments, isSettled, createdAt, updatedAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          d.id,
+          d.direction === 'I_OWE' ? 'I_OWE' : 'OWED_TO_ME',
+          d.personName || '',
+          Number(d.totalAmount || 0),
+          Number(d.paidAmount || 0),
+          d.reason || '',
+          d.dueDate || null,
+          JSON.stringify(d.payments || []),
+          d.isSettled ? 1 : 0,
+          d.createdAt || ts,
+          d.updatedAt || ts
+        );
+      }
+    });
+  } catch (e) {}
+}
+
+export async function clearAllDebts() {
+  try {
+    const db = await getDb();
+    await db.runAsync('DELETE FROM vault_debts');
+  } catch (e) {}
+}
+
 export async function saveAcknowledgedAlerts(acknowledgedAlerts = {}) {
   try {
     const db = await getDb();
@@ -843,25 +957,28 @@ export async function exportVaultBackupFile(
   expenses = [],
   events = [],
   savingsGoals = [],
-  savingsEntries = []
+  savingsEntries = [],
+  debts = []
 ) {
   const dateTag = new Date().toISOString().slice(0, 10);
   const fileName = `SecondBrainVault_${dateTag}.json`;
   const payload = JSON.stringify(
     {
       app: 'SecondBrainVault',
-      version: 5,
+      version: 6,
       exportedAt: new Date().toISOString(),
       itemCount: items.length,
       expenseCount: expenses.length,
       eventCount: events.length,
       savingsGoalCount: savingsGoals.length,
       savingsEntryCount: savingsEntries.length,
+      debtCount: debts.length,
       items,
       expenses,
       events,
       savingsGoals,
-      savingsEntries
+      savingsEntries,
+      debts
     },
     null,
     2

@@ -19,12 +19,14 @@ import { Feather } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
 import * as Clipboard from 'expo-clipboard';
 import * as LocalAuthentication from 'expo-local-authentication';
-import { useTheme } from '../theme/colors';
+import { useTheme, VAULT_SECTIONS } from '../theme/colors';
 import { isValidBackup, hapticTap, hapticNotify } from '../utils/helpers';
 import {
   exportVaultBackupFile,
   pickAndReadBackupFile
 } from '../storage/vaultStorage';
+
+const DEFAULT_BOTTOM_TABS = ['HOME', 'EXPENSES', 'CALENDAR', 'NOTE'];
 
 export default function SettingsModal({
   visible,
@@ -39,6 +41,7 @@ export default function SettingsModal({
   events = [],
   savingsGoals = [],
   savingsEntries = [],
+  debts = [],
   onRestoreBackup,
   onClearAllItems,
   onShowToast
@@ -50,6 +53,35 @@ export default function SettingsModal({
   const [showPasteImport, setShowPasteImport] = useState(false);
   const [importText, setImportText] = useState('');
   const [importError, setImportError] = useState('');
+  const [editingSlotIdx, setEditingSlotIdx] = useState(null);
+
+  const currentBottomTabs = useMemo(() => {
+    const raw = Array.isArray(settings.bottomTabs) ? settings.bottomTabs : DEFAULT_BOTTOM_TABS;
+    const valid = raw.filter((id) => VAULT_SECTIONS.some((s) => s.id === id));
+    return valid.length === 4 ? valid : DEFAULT_BOTTOM_TABS;
+  }, [settings.bottomTabs]);
+
+  function handlePickSlotSection(sectionId) {
+    if (editingSlotIdx === null) return;
+    hapticTap('light');
+    const next = [...currentBottomTabs];
+    const existingIdx = next.indexOf(sectionId);
+    if (existingIdx >= 0 && existingIdx !== editingSlotIdx) {
+      // Swap cleanly so all 4 bottom tabs stay unique
+      next[existingIdx] = next[editingSlotIdx];
+    }
+    next[editingSlotIdx] = sectionId;
+    onUpdateSettings({ ...settings, bottomTabs: next });
+    setEditingSlotIdx(null);
+    onShowToast && onShowToast('Bottom navigation updated!');
+  }
+
+  function handleResetBottomTabs() {
+    hapticTap('light');
+    onUpdateSettings({ ...settings, bottomTabs: DEFAULT_BOTTOM_TABS });
+    setEditingSlotIdx(null);
+    onShowToast && onShowToast('Bottom bar reset to default');
+  }
 
   function handleSetTheme(mode) {
     hapticTap('light');
@@ -96,7 +128,7 @@ export default function SettingsModal({
   async function handleExportFile() {
     hapticTap('medium');
     try {
-      await exportVaultBackupFile(items, expenses, events, savingsGoals, savingsEntries);
+      await exportVaultBackupFile(items, expenses, events, savingsGoals, savingsEntries, debts);
       onShowToast && onShowToast('Backup file ready');
     } catch (e) {
       Alert.alert('Export Error', e?.message || 'Could not share backup file.');
@@ -120,18 +152,20 @@ export default function SettingsModal({
       const payload = JSON.stringify(
         {
           app: 'SecondBrainVault',
-          version: 5,
+          version: 6,
           exportedAt: new Date().toISOString(),
           itemCount: items.length,
           expenseCount: expenses.length,
           eventCount: events.length,
           savingsGoalCount: savingsGoals.length,
           savingsEntryCount: savingsEntries.length,
+          debtCount: debts.length,
           items,
           expenses,
           events,
           savingsGoals,
-          savingsEntries
+          savingsEntries,
+          debts
         },
         null,
         2
@@ -158,13 +192,14 @@ export default function SettingsModal({
       const restoredSavingsEntries = Array.isArray(parsed.savingsEntries)
         ? parsed.savingsEntries
         : [];
+      const restoredDebts = Array.isArray(parsed.debts) ? parsed.debts : [];
       Alert.alert(
         'Confirm Restore',
         `Found ${cleanItems.length} vault items${
           restoredExpenses.length ? `, ${restoredExpenses.length} expenses` : ''
         }${restoredEvents.length ? `, ${restoredEvents.length} calendar dates` : ''}${
-          restoredSavingsGoals.length ? `, and ${restoredSavingsGoals.length} savings goals` : ''
-        }. Replace current data?`,
+          restoredSavingsGoals.length ? `, ${restoredSavingsGoals.length} savings goals` : ''
+        }${restoredDebts.length ? `, and ${restoredDebts.length} utang records` : ''}. Replace current data?`,
         [
           { text: 'Cancel', style: 'cancel' },
           {
@@ -177,7 +212,8 @@ export default function SettingsModal({
                   restoredExpenses,
                   restoredEvents,
                   restoredSavingsGoals,
-                  restoredSavingsEntries
+                  restoredSavingsEntries,
+                  restoredDebts
                 );
               setShowPasteImport(false);
               setImportText('');
@@ -297,6 +333,89 @@ export default function SettingsModal({
                     </Text>
                   </TouchableOpacity>
                 </View>
+              </View>
+
+              {/* Customizable Bottom Navigation Bar */}
+              <View style={styles.navCustomizerCard}>
+                <View style={styles.navCustomizerTop}>
+                  <View>
+                    <Text style={styles.rowCardTitle}>Bottom Navigation Bar</Text>
+                    <Text style={styles.rowCardSub}>
+                      Tap any slot to swap your 4 quick tabs
+                    </Text>
+                  </View>
+                  <TouchableOpacity onPress={handleResetBottomTabs} hitSlop={8}>
+                    <Text style={styles.navResetText}>Reset</Text>
+                  </TouchableOpacity>
+                </View>
+
+                <View style={styles.slotRow}>
+                  {currentBottomTabs.map((secId, idx) => {
+                    const meta =
+                      VAULT_SECTIONS.find((s) => s.id === secId) || VAULT_SECTIONS[0];
+                    const selected = editingSlotIdx === idx;
+                    return (
+                      <TouchableOpacity
+                        key={`slot_${idx}`}
+                        style={[styles.slotChip, selected && styles.slotChipActive]}
+                        onPress={() => {
+                          hapticTap('light');
+                          setEditingSlotIdx(selected ? null : idx);
+                        }}
+                        activeOpacity={0.75}
+                      >
+                        <Feather
+                          name={meta.icon}
+                          size={14}
+                          color={selected ? colors.solidBtnText : colors.textPrimary}
+                        />
+                        <Text
+                          style={[styles.slotLabel, selected && styles.slotLabelActive]}
+                          numberOfLines={1}
+                        >
+                          {meta.label}
+                        </Text>
+                      </TouchableOpacity>
+                    );
+                  })}
+                </View>
+
+                {editingSlotIdx !== null && (
+                  <View style={styles.slotPickerWrap}>
+                    <Text style={styles.slotPickerHint}>
+                      Pick section for Slot {editingSlotIdx + 1}:
+                    </Text>
+                    <View style={styles.slotPickerGrid}>
+                      {VAULT_SECTIONS.map((sec) => {
+                        const isCurrent = currentBottomTabs[editingSlotIdx] === sec.id;
+                        return (
+                          <TouchableOpacity
+                            key={sec.id}
+                            style={[
+                              styles.pickerOption,
+                              isCurrent && styles.pickerOptionActive
+                            ]}
+                            onPress={() => handlePickSlotSection(sec.id)}
+                          >
+                            <Feather
+                              name={sec.icon}
+                              size={12}
+                              color={isCurrent ? colors.solidBtnText : colors.textSecondary}
+                            />
+                            <Text
+                              style={[
+                                styles.pickerOptionText,
+                                isCurrent && styles.pickerOptionTextActive
+                              ]}
+                            >
+                              {sec.label}
+                            </Text>
+                          </TouchableOpacity>
+                        );
+                      })}
+                    </View>
+                  </View>
+                )}
               </View>
             </View>
 
@@ -798,5 +917,92 @@ const makeStyles = (colors) =>
       fontSize: 11,
       color: colors.textMuted,
       textAlign: 'center'
+    },
+    navCustomizerCard: {
+      backgroundColor: colors.surfaceElevated,
+      borderRadius: 12,
+      borderWidth: 1,
+      borderColor: colors.border,
+      padding: 14
+    },
+    navCustomizerTop: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      marginBottom: 10
+    },
+    navResetText: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: colors.textSecondary
+    },
+    slotRow: {
+      flexDirection: 'row',
+      gap: 6
+    },
+    slotChip: {
+      flex: 1,
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 4,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 9,
+      paddingVertical: 9,
+      paddingHorizontal: 4
+    },
+    slotChipActive: {
+      backgroundColor: colors.solidBtnBg,
+      borderColor: colors.solidBtnBg
+    },
+    slotLabel: {
+      fontSize: 10,
+      fontWeight: '700',
+      color: colors.textPrimary
+    },
+    slotLabelActive: {
+      color: colors.solidBtnText
+    },
+    slotPickerWrap: {
+      marginTop: 12,
+      paddingTop: 10,
+      borderTopWidth: 1,
+      borderTopColor: colors.border
+    },
+    slotPickerHint: {
+      fontSize: 11,
+      fontWeight: '700',
+      color: colors.textMuted,
+      marginBottom: 8
+    },
+    slotPickerGrid: {
+      flexDirection: 'row',
+      flexWrap: 'wrap',
+      gap: 6
+    },
+    pickerOption: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 5,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 8,
+      paddingHorizontal: 9,
+      paddingVertical: 6
+    },
+    pickerOptionActive: {
+      backgroundColor: colors.solidBtnBg,
+      borderColor: colors.solidBtnBg
+    },
+    pickerOptionText: {
+      fontSize: 11.5,
+      fontWeight: '600',
+      color: colors.textSecondary
+    },
+    pickerOptionTextActive: {
+      color: colors.solidBtnText,
+      fontWeight: '700'
     }
   });

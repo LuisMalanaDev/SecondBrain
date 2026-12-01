@@ -46,6 +46,10 @@ import {
   replaceEntriesForGoal,
   replaceAllSavings,
   clearAllSavings,
+  upsertDebt,
+  deleteDebtById,
+  replaceAllDebts,
+  clearAllDebts,
   saveAcknowledgedAlerts,
   saveCompanionState,
   deleteMediaFile,
@@ -54,6 +58,7 @@ import {
   saveVaultSettings
 } from './src/storage/vaultStorage';
 import {
+  makeId,
   filterItems,
   computeStats,
   computeExpenseStats,
@@ -70,6 +75,7 @@ import {
   computeCompanionProgress
 } from './src/utils/companionEngine';
 import {
+  ALKANSYA_GOAL_ID,
   computeOverallSavingsStats,
   extractSavingsTokenString
 } from './src/utils/savingsSync';
@@ -103,8 +109,10 @@ import PinLockModal from './src/components/PinLockModal';
 import SettingsModal from './src/components/SettingsModal';
 import ItemDetailModal from './src/components/ItemDetailModal';
 import PaginationBar from './src/components/PaginationBar';
+import TransferMoneyModal from './src/components/TransferMoneyModal';
 
 const VAULT_PAGE_SIZE = 8;
+const DEFAULT_BOTTOM_TABS = ['HOME', 'EXPENSES', 'CALENDAR', 'NOTE'];
 
 export default function App() {
   const [items, setItems] = useState([]);
@@ -112,6 +120,7 @@ export default function App() {
   const [events, setEvents] = useState([]);
   const [savingsGoals, setSavingsGoals] = useState([]);
   const [savingsEntries, setSavingsEntries] = useState([]);
+  const [debts, setDebts] = useState([]);
   const [acknowledgedAlerts, setAcknowledgedAlerts] = useState({});
   const [companionState, setCompanionState] = useState(DEFAULT_COMPANION_STATE);
   const [pinCode, setPinCode] = useState(null);
@@ -121,7 +130,10 @@ export default function App() {
     autoLockOnBackground: true,
     autoClearClipboard: true,
     notificationsEnabled: true,
-    themeMode: 'dark'
+    themeMode: 'dark',
+    dailyBudgetLimit: 0,
+    monthlyBudgetLimit: 0,
+    bottomTabs: DEFAULT_BOTTOM_TABS
   });
   const [isLoaded, setIsLoaded] = useState(false);
   const [isAppLocked, setIsAppLocked] = useState(false);
@@ -138,6 +150,7 @@ export default function App() {
       setEvents(state.events || []);
       setSavingsGoals(state.savingsGoals || []);
       setSavingsEntries(state.savingsEntries || []);
+      setDebts(state.debts || []);
       setAcknowledgedAlerts(state.acknowledgedAlerts || {});
       setCompanionState({
         ...DEFAULT_COMPANION_STATE,
@@ -167,6 +180,8 @@ export default function App() {
           setSavingsGoals={setSavingsGoals}
           savingsEntries={savingsEntries}
           setSavingsEntries={setSavingsEntries}
+          debts={debts}
+          setDebts={setDebts}
           acknowledgedAlerts={acknowledgedAlerts}
           setAcknowledgedAlerts={setAcknowledgedAlerts}
           companionState={companionState}
@@ -195,6 +210,8 @@ function AppShell({
   setSavingsGoals,
   savingsEntries,
   setSavingsEntries,
+  debts,
+  setDebts,
   acknowledgedAlerts,
   setAcknowledgedAlerts,
   companionState,
@@ -236,6 +253,11 @@ function AppShell({
   const [captureType, setCaptureType] = useState('NOTE');
   const [detailItemId, setDetailItemId] = useState(null);
   const [settingsVisible, setSettingsVisible] = useState(false);
+  const [transferModal, setTransferModal] = useState({
+    visible: false,
+    fromId: 'CASH',
+    toId: ALKANSYA_GOAL_ID
+  });
 
   const [pinModal, setPinModal] = useState({
     visible: false,
@@ -478,6 +500,97 @@ function AppShell({
     await clearAllExpenses();
     showToast('Expenses reset');
   }, [setExpenses, showToast]);
+
+  const handleSaveDebt = useCallback(
+    async (savedDebt) => {
+      setDebts((prev) => {
+        const idx = prev.findIndex((d) => d.id === savedDebt.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = savedDebt;
+          return next;
+        }
+        return [savedDebt, ...prev];
+      });
+      await upsertDebt(savedDebt);
+      showToast(`Saved utang record (${savedDebt.personName})`);
+    },
+    [setDebts, showToast]
+  );
+
+  const handleDeleteDebt = useCallback(
+    async (debtId) => {
+      setDebts((prev) => prev.filter((d) => d.id !== debtId));
+      await deleteDebtById(debtId);
+      showToast('Utang record removed');
+    },
+    [setDebts, showToast]
+  );
+
+  const handleRecordDebtPayment = useCallback(
+    async ({ debt, amount, note = '', syncToCash = true }) => {
+      if (!debt || !amount || amount <= 0) return;
+      const ts = new Date().toISOString();
+      const nextPaid = Math.min(
+        Number(debt.totalAmount) || 0,
+        Math.round(((Number(debt.paidAmount) || 0) + amount) * 100) / 100
+      );
+      const isNowSettled = nextPaid >= (Number(debt.totalAmount) || 0) - 0.005;
+      const paymentRec = {
+        id: makeId('pay'),
+        amount,
+        note,
+        createdAt: ts
+      };
+      const updatedDebt = {
+        ...debt,
+        paidAmount: nextPaid,
+        isSettled: isNowSettled,
+        payments: [paymentRec, ...(debt.payments || [])],
+        updatedAt: ts
+      };
+
+      setDebts((prev) => prev.map((d) => (d.id === updatedDebt.id ? updatedDebt : d)));
+      await upsertDebt(updatedDebt);
+
+      if (syncToCash) {
+        const isOwedToMe = debt.direction !== 'I_OWE';
+        const expEntry = {
+          id: makeId('exp'),
+          kind: isOwedToMe ? 'CASH_IN' : 'EXPENSE',
+          amount,
+          title: isOwedToMe
+            ? `Utang paid: ${debt.personName}`
+            : `Paid utang: ${debt.personName}`,
+          category: isOwedToMe ? 'Utang Paid' : 'Other',
+          createdAt: ts
+        };
+        setExpenses((prev) => [expEntry, ...prev]);
+        await addExpenseEntry(expEntry);
+      }
+
+      showToast(
+        isNowSettled
+          ? `Settled ${debt.personName}${syncToCash ? ' & updated Cash!' : '!'}`
+          : `Logged ₱${amount} payment (${debt.personName})`
+      );
+    },
+    [setDebts, setExpenses, showToast]
+  );
+
+  const handleUpdateBudgetLimits = useCallback(
+    async ({ dailyBudgetLimit, monthlyBudgetLimit }) => {
+      const next = {
+        ...settings,
+        dailyBudgetLimit: Number(dailyBudgetLimit) || 0,
+        monthlyBudgetLimit: Number(monthlyBudgetLimit) || 0
+      };
+      setSettings(next);
+      await saveVaultSettings(next);
+      showToast('Budget limits updated');
+    },
+    [settings, setSettings, showToast]
+  );
 
   const syncCloudSavingsNow = useCallback(
     async (showFeedback = false) => {
@@ -728,6 +841,107 @@ function AppShell({
       showToast(`Joined "${joinedGoal.title}" — Live Sync Active!`);
     },
     [setSavingsGoals, setSavingsEntries, showToast]
+  );
+
+  const handleExecuteTransfer = useCallback(
+    async ({ fromId, toId, fromLabel, toLabel, amount, note = '' }) => {
+      if (!amount || amount <= 0 || fromId === toId) return;
+      const ts = new Date().toISOString();
+
+      // 1. Deduct / Withdraw from source
+      if (fromId === 'CASH') {
+        const expEntry = {
+          id: makeId('exp'),
+          kind: 'EXPENSE',
+          amount,
+          title: note || `Transfer → ${toLabel}`,
+          category: 'Savings Transfer',
+          createdAt: ts
+        };
+        setExpenses((prev) => [expEntry, ...prev]);
+        await addExpenseEntry(expEntry);
+      } else {
+        const sourceGoal =
+          fromId === ALKANSYA_GOAL_ID
+            ? null
+            : (savingsGoalsRef.current || []).find((g) => g.id === fromId) || null;
+        const byRole = sourceGoal?.mode === 'TOGETHER' ? sourceGoal.myRole || 'OWNER' : 'OWNER';
+        const byName =
+          sourceGoal?.mode === 'TOGETHER'
+            ? byRole === 'PARTNER'
+              ? sourceGoal.partnerName || 'Partner'
+              : sourceGoal.ownerName || 'Me'
+            : 'Me';
+
+        const withdrawEntry = {
+          id: makeId(fromId === ALKANSYA_GOAL_ID ? 'alk' : 'se'),
+          goalId: fromId,
+          kind: 'WITHDRAW',
+          amount,
+          byRole,
+          byName,
+          note: note || `Transfer → ${toLabel}`,
+          createdAt: ts
+        };
+        setSavingsEntries((prev) => [withdrawEntry, ...prev]);
+        await addSavingsEntry(withdrawEntry);
+        if (sourceGoal?.mode === 'TOGETHER') {
+          await pushSharedEntryToCloud(withdrawEntry);
+        }
+      }
+
+      // 2. Credit / Deposit into destination
+      if (toId === 'CASH') {
+        const cashInEntry = {
+          id: makeId('exp'),
+          kind: 'CASH_IN',
+          amount,
+          title: note || `Transfer ← ${fromLabel}`,
+          category: 'Savings Transfer',
+          createdAt: ts
+        };
+        setExpenses((prev) => [cashInEntry, ...prev]);
+        await addExpenseEntry(cashInEntry);
+      } else {
+        const destGoal =
+          toId === ALKANSYA_GOAL_ID
+            ? null
+            : (savingsGoalsRef.current || []).find((g) => g.id === toId) || null;
+        const byRole = destGoal?.mode === 'TOGETHER' ? destGoal.myRole || 'OWNER' : 'OWNER';
+        const byName =
+          destGoal?.mode === 'TOGETHER'
+            ? byRole === 'PARTNER'
+              ? destGoal.partnerName || 'Partner'
+              : destGoal.ownerName || 'Me'
+            : 'Me';
+
+        const depositEntry = {
+          id: makeId(toId === ALKANSYA_GOAL_ID ? 'alk' : 'se'),
+          goalId: toId,
+          kind: 'DEPOSIT',
+          amount,
+          byRole,
+          byName,
+          note: note || `Transfer ← ${fromLabel}`,
+          createdAt: ts
+        };
+        setSavingsEntries((prev) => [depositEntry, ...prev]);
+        await addSavingsEntry(depositEntry);
+        if (destGoal) {
+          const updatedGoal = { ...destGoal, updatedAt: ts };
+          setSavingsGoals((prev) =>
+            prev.map((g) => (g.id === updatedGoal.id ? updatedGoal : g))
+          );
+          await upsertSavingsGoal(updatedGoal);
+          if (destGoal.mode === 'TOGETHER') {
+            await pushSharedEntryToCloud(depositEntry);
+          }
+        }
+      }
+
+      showToast(`Moved ₱${amount}: ${fromLabel} → ${toLabel}`);
+    },
+    [setExpenses, setSavingsEntries, setSavingsGoals, showToast]
   );
 
   const handleMergeSharedSavingsGoal = useCallback(
@@ -1016,7 +1230,8 @@ function AppShell({
     restoredExpenses = [],
     restoredEvents = [],
     restoredSavingsGoals = [],
-    restoredSavingsEntries = []
+    restoredSavingsEntries = [],
+    restoredDebts = []
   ) => {
     setItems(restoredItems);
     await replaceAllVaultItems(restoredItems);
@@ -1034,6 +1249,10 @@ function AppShell({
       setSavingsEntries(safeEntries);
       await replaceAllSavings(restoredSavingsGoals, safeEntries);
     }
+    if (Array.isArray(restoredDebts)) {
+      setDebts(restoredDebts);
+      await replaceAllDebts(restoredDebts);
+    }
   };
 
   const handleClearAllItems = async () => {
@@ -1042,6 +1261,7 @@ function AppShell({
     setEvents([]);
     setSavingsGoals([]);
     setSavingsEntries([]);
+    setDebts([]);
     setAcknowledgedAlerts({});
     setCompanionState(DEFAULT_COMPANION_STATE);
     setDetailItemId(null);
@@ -1050,6 +1270,7 @@ function AppShell({
     await clearAllExpenses();
     await clearAllVaultEvents();
     await clearAllSavings();
+    await clearAllDebts();
     await saveCompanionState(DEFAULT_COMPANION_STATE);
   };
 
@@ -1347,9 +1568,19 @@ function AppShell({
       {activeSection === 'EXPENSES' && (
         <ExpensesSection
           expenses={expenses}
+          debts={debts}
+          dailyBudgetLimit={Number(settings.dailyBudgetLimit) || 0}
+          monthlyBudgetLimit={Number(settings.monthlyBudgetLimit) || 0}
+          onUpdateBudgetLimits={handleUpdateBudgetLimits}
+          onOpenTransfer={(fromId = 'CASH', toId = ALKANSYA_GOAL_ID) =>
+            setTransferModal({ visible: true, fromId, toId })
+          }
           onAddEntry={handleAddExpense}
           onDeleteEntry={handleDeleteExpense}
           onClearAll={handleClearExpenses}
+          onSaveDebt={handleSaveDebt}
+          onDeleteDebt={handleDeleteDebt}
+          onRecordDebtPayment={handleRecordDebtPayment}
           externalModalTrigger={expenseModalTrigger}
           onExternalTriggerHandled={() => setExpenseModalTrigger(null)}
         />
@@ -1362,6 +1593,9 @@ function AppShell({
           entries={savingsEntries}
           cloudSyncStatus={cloudSyncStatus}
           onManualSync={() => syncCloudSavingsNow(true)}
+          onOpenTransfer={(fromId = 'CASH', toId = ALKANSYA_GOAL_ID) =>
+            setTransferModal({ visible: true, fromId, toId })
+          }
           onSaveGoal={handleSaveSavingsGoal}
           onDeleteGoal={handleDeleteSavingsGoal}
           onAddEntry={handleAddSavingsEntry}
@@ -1384,8 +1618,11 @@ function AppShell({
           events={events}
           savingsGoals={savingsGoals}
           savingsEntries={savingsEntries}
+          debts={debts}
+          monthlyBudgetLimit={Number(settings.monthlyBudgetLimit) || 0}
           stats={stats}
           onSelectSection={handleSelectSection}
+          onShowToast={showToast}
         />
       )}
 
@@ -1526,15 +1763,25 @@ function AppShell({
       )}
       </View>
 
-      {/* Docked One-Handed Bottom Bar (always safely above Android nav buttons) */}
+      {/* Docked One-Handed Bottom Bar (customizable 4 slots in Settings) */}
       <View style={styles.bottomBar}>
-        {[
-          { id: 'HOME', label: 'Home', icon: 'home' },
-          { id: 'EXPENSES', label: 'Expenses', icon: 'credit-card' },
-          null,
-          { id: 'CALENDAR', label: 'Calendar', icon: 'calendar', showDot: activeTodayAlarmsCount > 0 },
-          { id: 'NOTE', label: 'Notes', icon: 'file-text' }
-        ].map((tab) => {
+        {(() => {
+          const configuredIds = Array.isArray(settings.bottomTabs)
+            ? settings.bottomTabs.filter((id) => VAULT_SECTIONS.some((s) => s.id === id))
+            : [];
+          const tabIds =
+            configuredIds.length === 4 ? configuredIds : DEFAULT_BOTTOM_TABS;
+          const resolvedTabs = tabIds.map((id) => {
+            const meta = VAULT_SECTIONS.find((s) => s.id === id) || VAULT_SECTIONS[0];
+            return {
+              id: meta.id,
+              label: meta.label,
+              icon: meta.icon,
+              showDot: meta.id === 'CALENDAR' && activeTodayAlarmsCount > 0
+            };
+          });
+          return [resolvedTabs[0], resolvedTabs[1], null, resolvedTabs[2], resolvedTabs[3]];
+        })().map((tab) => {
           if (!tab) {
             return (
               <TouchableOpacity
@@ -1636,6 +1883,19 @@ function AppShell({
         onCancel={() => setPinModal((p) => ({ ...p, visible: false }))}
       />
 
+      {/* 1-Tap Transfer Money Modal */}
+      <TransferMoneyModal
+        visible={transferModal.visible}
+        initialFrom={transferModal.fromId}
+        initialTo={transferModal.toId}
+        cashBalance={expenseStats.balance}
+        alkansyaBalance={savingsStats.alkansyaSaved}
+        goals={savingsGoals}
+        savingsEntries={savingsEntries}
+        onTransfer={handleExecuteTransfer}
+        onClose={() => setTransferModal((m) => ({ ...m, visible: false }))}
+      />
+
       {/* Settings Modal */}
       <SettingsModal
         visible={settingsVisible}
@@ -1650,6 +1910,7 @@ function AppShell({
         events={events}
         savingsGoals={savingsGoals}
         savingsEntries={savingsEntries}
+        debts={debts}
         onRestoreBackup={handleRestoreBackup}
         onClearAllItems={handleClearAllItems}
         onShowToast={showToast}

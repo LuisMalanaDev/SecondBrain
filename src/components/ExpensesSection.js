@@ -33,6 +33,7 @@ import {
 } from '../utils/helpers';
 import DatePickerModal from './DatePickerModal';
 import PaginationBar from './PaginationBar';
+import UtangTabView from './UtangTabView';
 
 const EXPENSES_PAGE_SIZE = 12;
 
@@ -55,15 +56,28 @@ const KIND_FILTERS = [
 
 export default function ExpensesSection({
   expenses = [],
+  debts = [],
+  dailyBudgetLimit = 0,
+  monthlyBudgetLimit = 0,
+  onUpdateBudgetLimits,
+  onOpenTransfer,
   onAddEntry,
   onDeleteEntry,
   onClearAll,
+  onSaveDebt,
+  onDeleteDebt,
+  onRecordDebtPayment,
   externalModalTrigger,
   onExternalTriggerHandled
 }) {
   const { colors } = useTheme();
   const insets = useSafeAreaInsets();
   const styles = useMemo(() => makeStyles(colors), [colors]);
+
+  const [activeSubTab, setActiveSubTab] = useState('LEDGER'); // 'LEDGER' | 'UTANG'
+  const [budgetModalOpen, setBudgetModalOpen] = useState(false);
+  const [dailyInput, setDailyInput] = useState('');
+  const [monthlyInput, setMonthlyInput] = useState('');
 
   const [dateFilter, setDateFilter] = useState('ALL');
   const [customFilterDate, setCustomFilterDate] = useState(toLocalDateKey(new Date()));
@@ -82,6 +96,49 @@ export default function ExpensesSection({
   const [error, setError] = useState('');
 
   const overallStats = useMemo(() => computeExpenseStats(expenses), [expenses]);
+
+  const todaySpend = useMemo(() => {
+    const tk = toLocalDateKey(new Date());
+    return expenses.reduce((sum, e) => {
+      if (e.kind !== 'CASH_IN' && toLocalDateKey(e.createdAt) === tk) {
+        return sum + (Number(e.amount) || 0);
+      }
+      return sum;
+    }, 0);
+  }, [expenses]);
+
+  const monthSpend = useMemo(() => {
+    const mp = toLocalDateKey(new Date()).slice(0, 7);
+    return expenses.reduce((sum, e) => {
+      if (e.kind !== 'CASH_IN' && toLocalDateKey(e.createdAt).startsWith(mp)) {
+        return sum + (Number(e.amount) || 0);
+      }
+      return sum;
+    }, 0);
+  }, [expenses]);
+
+  const openUtangCount = useMemo(
+    () => debts.filter((d) => d && !d.isSettled).length,
+    [debts]
+  );
+
+  function openBudgetModal() {
+    hapticTap('light');
+    setDailyInput(dailyBudgetLimit > 0 ? String(dailyBudgetLimit) : '');
+    setMonthlyInput(monthlyBudgetLimit > 0 ? String(monthlyBudgetLimit) : '');
+    setBudgetModalOpen(true);
+  }
+
+  function handleSaveBudgets() {
+    const dVal = Math.max(0, parseFloat(dailyInput) || 0);
+    const mVal = Math.max(0, parseFloat(monthlyInput) || 0);
+    hapticNotify('success');
+    onUpdateBudgetLimits?.({
+      dailyBudgetLimit: Math.round(dVal * 100) / 100,
+      monthlyBudgetLimit: Math.round(mVal * 100) / 100
+    });
+    setBudgetModalOpen(false);
+  }
 
   const markedDateKeys = useMemo(
     () => Array.from(new Set(expenses.map((e) => toLocalDateKey(e.createdAt)))),
@@ -237,8 +294,83 @@ export default function ExpensesSection({
   const yestKey = addDaysToDateKey(todayKey, -1);
   const hasActiveFilter = dateFilter !== 'ALL' || kindFilter !== 'ALL';
 
+  const projectedDailyOver =
+    kind === 'EXPENSE' &&
+    dailyBudgetLimit > 0 &&
+    entryDateKey === todayKey &&
+    parsedInput > 0 &&
+    todaySpend + parsedInput > dailyBudgetLimit
+      ? Math.round((todaySpend + parsedInput - dailyBudgetLimit) * 100) / 100
+      : 0;
+
+  const projectedMonthlyOver =
+    kind === 'EXPENSE' &&
+    monthlyBudgetLimit > 0 &&
+    entryDateKey.startsWith(todayKey.slice(0, 7)) &&
+    parsedInput > 0 &&
+    monthSpend + parsedInput > monthlyBudgetLimit
+      ? Math.round((monthSpend + parsedInput - monthlyBudgetLimit) * 100) / 100
+      : 0;
+
   return (
     <View style={styles.container}>
+      {/* Sub-tab Switcher: Cash & Spending | Utang / IOU */}
+      <View style={styles.subTabWrap}>
+        <View style={styles.subTabBar}>
+          <TouchableOpacity
+            style={[styles.subTabBtn, activeSubTab === 'LEDGER' && styles.subTabBtnActive]}
+            onPress={() => {
+              hapticTap('light');
+              setActiveSubTab('LEDGER');
+            }}
+          >
+            <Feather
+              name="credit-card"
+              size={13}
+              color={activeSubTab === 'LEDGER' ? colors.solidBtnText : colors.textMuted}
+            />
+            <Text
+              style={[
+                styles.subTabText,
+                activeSubTab === 'LEDGER' && styles.subTabTextActive
+              ]}
+            >
+              Cash & Spending
+            </Text>
+          </TouchableOpacity>
+
+          <TouchableOpacity
+            style={[styles.subTabBtn, activeSubTab === 'UTANG' && styles.subTabBtnActive]}
+            onPress={() => {
+              hapticTap('light');
+              setActiveSubTab('UTANG');
+            }}
+          >
+            <Feather
+              name="users"
+              size={13}
+              color={activeSubTab === 'UTANG' ? colors.solidBtnText : colors.textMuted}
+            />
+            <Text
+              style={[
+                styles.subTabText,
+                activeSubTab === 'UTANG' && styles.subTabTextActive
+              ]}
+            >
+              Utang / IOU{openUtangCount > 0 ? ` (${openUtangCount})` : ''}
+            </Text>
+          </TouchableOpacity>
+        </View>
+      </View>
+
+      {activeSubTab === 'UTANG' ? (
+        <UtangTabView
+          debts={debts}
+          onSaveDebt={onSaveDebt}
+          onDeleteDebt={onDeleteDebt}
+          onRecordPayment={onRecordDebtPayment}
+        />
+      ) : (
       <FlatList
         ref={listRef}
         data={paginatedExpenses}
@@ -313,7 +445,133 @@ export default function ExpensesSection({
                   <Text style={styles.expenseBtnText}>Add Expense</Text>
                 </TouchableOpacity>
               </View>
+
+              <View style={styles.quickUtilityRow}>
+                {onOpenTransfer && (
+                  <TouchableOpacity
+                    style={styles.quickUtilityBtn}
+                    onPress={() => {
+                      hapticTap('light');
+                      onOpenTransfer('CASH');
+                    }}
+                    activeOpacity={0.75}
+                  >
+                    <Feather name="repeat" size={12} color={colors.textPrimary} />
+                    <Text style={styles.quickUtilityText}>Move to Alkansya / Goal</Text>
+                  </TouchableOpacity>
+                )}
+                <TouchableOpacity
+                  style={styles.quickUtilityBtn}
+                  onPress={openBudgetModal}
+                  activeOpacity={0.75}
+                >
+                  <Feather name="sliders" size={12} color={colors.textPrimary} />
+                  <Text style={styles.quickUtilityText}>
+                    {dailyBudgetLimit > 0 || monthlyBudgetLimit > 0
+                      ? 'Edit Limits'
+                      : 'Set Budget Limit'}
+                  </Text>
+                </TouchableOpacity>
+              </View>
             </View>
+
+            {/* Daily & Monthly Budget Limit Meter */}
+            {(dailyBudgetLimit > 0 || monthlyBudgetLimit > 0) && (
+              <TouchableOpacity
+                style={styles.budgetCard}
+                onPress={openBudgetModal}
+                activeOpacity={0.8}
+              >
+                <View style={styles.budgetHeader}>
+                  <Text style={styles.budgetHeading}>SPENDING LIMITS</Text>
+                  <Text style={styles.budgetEditLink}>Edit</Text>
+                </View>
+
+                {dailyBudgetLimit > 0 && (() => {
+                  const pct = Math.min(100, Math.round((todaySpend / dailyBudgetLimit) * 100));
+                  const left = Math.round((dailyBudgetLimit - todaySpend) * 100) / 100;
+                  const barColor =
+                    left < 0
+                      ? colors.danger
+                      : pct >= 80
+                      ? colors.warning
+                      : colors.textPrimary;
+                  return (
+                    <View style={{ marginBottom: monthlyBudgetLimit > 0 ? 10 : 0 }}>
+                      <View style={styles.budgetRowTop}>
+                        <Text style={styles.budgetLbl}>
+                          Today: {formatPeso(todaySpend)} / {formatPeso(dailyBudgetLimit)}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.budgetRight,
+                            left < 0
+                              ? { color: colors.danger }
+                              : pct >= 80
+                              ? { color: colors.warning }
+                              : { color: colors.success }
+                          ]}
+                        >
+                          {left < 0
+                            ? `Over by ${formatPeso(Math.abs(left))}!`
+                            : `${formatPeso(left)} safe left`}
+                        </Text>
+                      </View>
+                      <View style={styles.budgetTrack}>
+                        <View
+                          style={[
+                            styles.budgetFill,
+                            { width: `${pct}%`, backgroundColor: barColor }
+                          ]}
+                        />
+                      </View>
+                    </View>
+                  );
+                })()}
+
+                {monthlyBudgetLimit > 0 && (() => {
+                  const pct = Math.min(100, Math.round((monthSpend / monthlyBudgetLimit) * 100));
+                  const left = Math.round((monthlyBudgetLimit - monthSpend) * 100) / 100;
+                  const barColor =
+                    left < 0
+                      ? colors.danger
+                      : pct >= 80
+                      ? colors.warning
+                      : colors.textPrimary;
+                  return (
+                    <View>
+                      <View style={styles.budgetRowTop}>
+                        <Text style={styles.budgetLbl}>
+                          Month: {formatPeso(monthSpend)} / {formatPeso(monthlyBudgetLimit)}
+                        </Text>
+                        <Text
+                          style={[
+                            styles.budgetRight,
+                            left < 0
+                              ? { color: colors.danger }
+                              : pct >= 80
+                              ? { color: colors.warning }
+                              : { color: colors.textSecondary }
+                          ]}
+                        >
+                          {left < 0
+                            ? `Over by ${formatPeso(Math.abs(left))}!`
+                            : `${formatPeso(left)} left`}
+                        </Text>
+                      </View>
+                      <View style={styles.budgetTrack}>
+                        <View
+                          style={[
+                            styles.budgetFill,
+                            { width: `${pct}%`, backgroundColor: barColor }
+                          ]}
+                        />
+                      </View>
+                    </View>
+                  );
+                })()}
+              </TouchableOpacity>
+            )}
 
             {expenses.length > 0 && (
               <View style={styles.filtersWrap}>
@@ -500,6 +758,64 @@ export default function ExpensesSection({
           </View>
         }
       />
+      )}
+
+      {/* Budget Limit Setup Modal */}
+      <Modal
+        visible={budgetModalOpen}
+        transparent
+        animationType="slide"
+        onRequestClose={() => setBudgetModalOpen(false)}
+      >
+        <KeyboardAvoidingView
+          style={styles.modalBackdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.modalSheet, { paddingBottom: Math.max(18, insets.bottom + 8) }]}>
+            <View style={styles.modalHeader}>
+              <Text style={styles.modalTitle}>Spending Budget Limits</Text>
+              <TouchableOpacity
+                onPress={() => setBudgetModalOpen(false)}
+                style={styles.modalCloseBtn}
+                hitSlop={10}
+              >
+                <Feather name="x" size={16} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <Text style={styles.inputLabel}>DAILY LIMIT (PESOS — LEAVE BLANK FOR OFF)</Text>
+            <View style={styles.amountInputWrap}>
+              <Text style={styles.pesoPrefix}>₱</Text>
+              <TextInput
+                style={styles.amountInput}
+                placeholder="e.g. 300"
+                placeholderTextColor={colors.textMuted}
+                keyboardType="decimal-pad"
+                value={dailyInput}
+                onChangeText={(raw) => setDailyInput(raw.replace(/[^0-9.]/g, ''))}
+              />
+            </View>
+
+            <Text style={styles.inputLabel}>MONTHLY LIMIT (PESOS — LEAVE BLANK FOR OFF)</Text>
+            <View style={styles.amountInputWrap}>
+              <Text style={styles.pesoPrefix}>₱</Text>
+              <TextInput
+                style={styles.amountInput}
+                placeholder="e.g. 5000"
+                placeholderTextColor={colors.textMuted}
+                keyboardType="decimal-pad"
+                value={monthlyInput}
+                onChangeText={(raw) => setMonthlyInput(raw.replace(/[^0-9.]/g, ''))}
+              />
+            </View>
+
+            <TouchableOpacity style={styles.saveBtn} onPress={handleSaveBudgets} activeOpacity={0.85}>
+              <Text style={styles.saveBtnText}>Save Budget Limits</Text>
+            </TouchableOpacity>
+            <View style={{ height: 14 }} />
+          </View>
+        </KeyboardAvoidingView>
+      </Modal>
 
       <DatePickerModal
         visible={filterCalendarOpen}
@@ -734,6 +1050,17 @@ export default function ExpensesSection({
                 </View>
               )}
 
+              {(projectedDailyOver > 0 || projectedMonthlyOver > 0) && (
+                <View style={styles.budgetWarnBox}>
+                  <Feather name="alert-triangle" size={14} color={colors.warning} />
+                  <Text style={styles.budgetWarnText}>
+                    {projectedDailyOver > 0
+                      ? `Heads up: This puts you ${formatPeso(projectedDailyOver)} over your ${formatPeso(dailyBudgetLimit)} daily limit!`
+                      : `Heads up: This puts you ${formatPeso(projectedMonthlyOver)} over your ${formatPeso(monthlyBudgetLimit)} monthly limit!`}
+                  </Text>
+                </View>
+              )}
+
               {error ? <Text style={styles.errorText}>{error}</Text> : null}
 
               <TouchableOpacity style={styles.saveBtn} onPress={handleSave} activeOpacity={0.85}>
@@ -772,6 +1099,135 @@ const makeStyles = (colors) =>
   StyleSheet.create({
     container: {
       flex: 1
+    },
+    subTabWrap: {
+      paddingHorizontal: 20,
+      paddingTop: 6,
+      paddingBottom: 6
+    },
+    subTabBar: {
+      flexDirection: 'row',
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 11,
+      padding: 3,
+      gap: 4
+    },
+    subTabBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      paddingVertical: 8,
+      borderRadius: 8
+    },
+    subTabBtnActive: {
+      backgroundColor: colors.solidBtnBg
+    },
+    subTabText: {
+      fontSize: 12.5,
+      fontWeight: '600',
+      color: colors.textMuted
+    },
+    subTabTextActive: {
+      color: colors.solidBtnText,
+      fontWeight: '700'
+    },
+    quickUtilityRow: {
+      flexDirection: 'row',
+      gap: 8,
+      marginTop: 10
+    },
+    quickUtilityBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 5,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 9,
+      paddingVertical: 8,
+      paddingHorizontal: 8
+    },
+    quickUtilityText: {
+      fontSize: 11.5,
+      fontWeight: '700',
+      color: colors.textPrimary
+    },
+    budgetCard: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 14,
+      padding: 14,
+      marginBottom: 14
+    },
+    budgetHeader: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginBottom: 8
+    },
+    budgetHeading: {
+      fontSize: 10,
+      fontWeight: '700',
+      color: colors.textMuted,
+      letterSpacing: 0.8
+    },
+    budgetEditLink: {
+      fontSize: 11.5,
+      fontWeight: '700',
+      color: colors.textSecondary
+    },
+    budgetRowTop: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      marginBottom: 5
+    },
+    budgetLbl: {
+      fontSize: 12,
+      fontWeight: '700',
+      color: colors.textPrimary,
+      fontVariant: ['tabular-nums']
+    },
+    budgetRight: {
+      fontSize: 11.5,
+      fontWeight: '700',
+      fontVariant: ['tabular-nums']
+    },
+    budgetTrack: {
+      height: 5,
+      backgroundColor: colors.surfaceSubtle,
+      borderRadius: 3,
+      overflow: 'hidden'
+    },
+    budgetFill: {
+      height: '100%',
+      borderRadius: 3
+    },
+    budgetWarnBox: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 8,
+      backgroundColor: colors.warningTint,
+      borderWidth: 1,
+      borderColor: colors.warningBorder,
+      borderRadius: 10,
+      paddingHorizontal: 12,
+      paddingVertical: 9,
+      marginBottom: 12
+    },
+    budgetWarnText: {
+      flex: 1,
+      fontSize: 12,
+      fontWeight: '700',
+      color: colors.warning,
+      lineHeight: 16
     },
     listContent: {
       paddingHorizontal: 20,

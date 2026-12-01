@@ -74,6 +74,7 @@ export default function SavingsSection({
   entries = [],
   cloudSyncStatus = 'idle',
   onManualSync,
+  onOpenTransfer,
   onSaveGoal,
   onDeleteGoal,
   onAddEntry,
@@ -645,6 +646,19 @@ export default function SavingsSection({
         <View style={styles.heroCard}>
           <View style={styles.heroTopRow}>
             <Text style={styles.heroLabel}>TOTAL SAVINGS (ALKANSYA + GOALS)</Text>
+            {onOpenTransfer && (
+              <TouchableOpacity
+                style={styles.transferMiniBtn}
+                onPress={() => {
+                  hapticTap('light');
+                  onOpenTransfer('CASH', ALKANSYA_GOAL_ID);
+                }}
+                hitSlop={6}
+              >
+                <Feather name="repeat" size={11} color={colors.textPrimary} />
+                <Text style={styles.transferMiniText}>Transfer</Text>
+              </TouchableOpacity>
+            )}
           </View>
 
           <Text style={styles.heroAmount}>{formatPeso(overallStats.totalSaved)}</Text>
@@ -2985,5 +2999,21 @@ const makeStyles = (colors) =>
       fontSize: 13,
       fontWeight: '800',
       color: colors.solidBtnText
+    },
+    transferMiniBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.borderHover,
+      borderRadius: 8,
+      paddingHorizontal: 9,
+      paddingVertical: 4
+    },
+    transferMiniText: {
+      fontSize: 11,
+      fontWeight: '700',
+      color: colors.textPrimary
     }
   });

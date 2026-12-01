@@ -6,13 +6,16 @@
 
 import React, { useState, useMemo, useEffect } from 'react';
 import {
+  Modal,
   View,
   Text,
   TouchableOpacity,
   ScrollView,
-  StyleSheet
+  StyleSheet,
+  Alert
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
+import * as Clipboard from 'expo-clipboard';
 import { useTheme } from '../theme/colors';
 import {
   toLocalDateKey,
@@ -29,6 +32,14 @@ import {
 import DatePickerModal from './DatePickerModal';
 import PaginationBar from './PaginationBar';
 import { computeOverallSavingsStats } from '../utils/savingsSync';
+import {
+  getMonthKey,
+  shiftMonthKey,
+  computeMonthlyFinanceSummary,
+  buildMonthlyTextReport,
+  shareMonthlyTextReport,
+  exportMonthlyCsvFile
+} from '../utils/financeReport';
 
 const TOP_EXPENSES_PAGE_SIZE = 5;
 
@@ -47,8 +58,11 @@ export default function AnalyticsSection({
   events = [],
   savingsGoals = [],
   savingsEntries = [],
+  debts = [],
+  monthlyBudgetLimit = 0,
   stats,
-  onSelectSection
+  onSelectSection,
+  onShowToast
 }) {
   const { colors } = useTheme();
   const styles = useMemo(() => makeStyles(colors), [colors]);
@@ -60,6 +74,68 @@ export default function AnalyticsSection({
   const [calendarOpen, setCalendarOpen] = useState(false);
   const [selectedDayKey, setSelectedDayKey] = useState(todayKey);
   const [topExpPage, setTopExpPage] = useState(1);
+  const [reportModalOpen, setReportModalOpen] = useState(false);
+  const [reportMonthKey, setReportMonthKey] = useState(() => getMonthKey(new Date()));
+
+  const reportSummary = useMemo(
+    () =>
+      computeMonthlyFinanceSummary({
+        monthKey: reportMonthKey,
+        expenses,
+        savingsGoals,
+        savingsEntries,
+        debts,
+        monthlyBudgetLimit
+      }),
+    [reportMonthKey, expenses, savingsGoals, savingsEntries, debts, monthlyBudgetLimit]
+  );
+
+  async function handleShareReportText() {
+    hapticTap('medium');
+    try {
+      await shareMonthlyTextReport({
+        monthKey: reportMonthKey,
+        expenses,
+        savingsGoals,
+        savingsEntries,
+        debts,
+        monthlyBudgetLimit
+      });
+    } catch (e) {}
+  }
+
+  async function handleCopyReportText() {
+    hapticTap('light');
+    try {
+      const txt = buildMonthlyTextReport({
+        monthKey: reportMonthKey,
+        expenses,
+        savingsGoals,
+        savingsEntries,
+        debts,
+        monthlyBudgetLimit
+      });
+      await Clipboard.setStringAsync(txt);
+      onShowToast && onShowToast(`Copied ${reportSummary.monthLabel} report!`);
+    } catch (e) {}
+  }
+
+  async function handleExportCsv() {
+    hapticTap('medium');
+    try {
+      await exportMonthlyCsvFile({
+        monthKey: reportMonthKey,
+        expenses,
+        savingsGoals,
+        savingsEntries,
+        debts,
+        monthlyBudgetLimit
+      });
+      onShowToast && onShowToast(`Exported ${reportSummary.monthLabel} CSV!`);
+    } catch (e) {
+      Alert.alert('Export Error', e?.message || 'Could not export CSV file.');
+    }
+  }
 
   const markedDateKeys = useMemo(
     () =>
@@ -404,6 +480,26 @@ export default function AnalyticsSection({
         {/* ==================== FINANCE / EXPENSES SECTION ==================== */}
         {(scope === 'ALL' || scope === 'FINANCE') && (
           <>
+            <TouchableOpacity
+              style={styles.exportBanner}
+              onPress={() => {
+                hapticTap('light');
+                setReportModalOpen(true);
+              }}
+              activeOpacity={0.8}
+            >
+              <View style={styles.exportIconBox}>
+                <Feather name="file-text" size={14} color={colors.textPrimary} />
+              </View>
+              <View style={{ flex: 1 }}>
+                <Text style={styles.exportBannerTitle}>Monthly Expense & Savings Report</Text>
+                <Text style={styles.exportBannerSub}>
+                  Export clean text summary or spreadsheet CSV
+                </Text>
+              </View>
+              <Feather name="download" size={15} color={colors.textSecondary} />
+            </TouchableOpacity>
+
             <View style={styles.gridRow}>
               <View style={styles.statCard}>
                 <Text style={styles.statLabel}>CASH ADDED</Text>
@@ -895,6 +991,108 @@ export default function AnalyticsSection({
         }}
         onClose={() => setCalendarOpen(false)}
       />
+
+      {/* Monthly Report Export Modal */}
+      <Modal
+        visible={reportModalOpen}
+        transparent
+        animationType="fade"
+        onRequestClose={() => setReportModalOpen(false)}
+      >
+        <View style={styles.reportBackdrop}>
+          <View style={styles.reportCard}>
+            <View style={styles.reportHeader}>
+              <Text style={styles.reportTitle}>Monthly Finance Report</Text>
+              <TouchableOpacity onPress={() => setReportModalOpen(false)} hitSlop={10}>
+                <Feather name="x" size={18} color={colors.textSecondary} />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.monthNavRow}>
+              <TouchableOpacity
+                style={styles.monthNavBtn}
+                onPress={() => {
+                  hapticTap('light');
+                  setReportMonthKey((k) => shiftMonthKey(k, -1));
+                }}
+              >
+                <Feather name="chevron-left" size={16} color={colors.textPrimary} />
+              </TouchableOpacity>
+              <Text style={styles.monthNavLabel}>{reportSummary.monthLabel}</Text>
+              <TouchableOpacity
+                style={styles.monthNavBtn}
+                onPress={() => {
+                  hapticTap('light');
+                  setReportMonthKey((k) => shiftMonthKey(k, 1));
+                }}
+              >
+                <Feather name="chevron-right" size={16} color={colors.textPrimary} />
+              </TouchableOpacity>
+            </View>
+
+            <View style={styles.reportPreview}>
+              <View style={styles.reportRow}>
+                <Text style={styles.reportKey}>Cash Added</Text>
+                <Text style={[styles.reportVal, { color: colors.success }]}>
+                  +{formatPeso(reportSummary.cashIn)}
+                </Text>
+              </View>
+              <View style={styles.reportRow}>
+                <Text style={styles.reportKey}>Total Spent</Text>
+                <Text style={styles.reportVal}>-{formatPeso(reportSummary.totalSpent)}</Text>
+              </View>
+              <View style={styles.reportRow}>
+                <Text style={styles.reportKey}>Alkansya Net (Month)</Text>
+                <Text style={styles.reportVal}>
+                  {reportSummary.alkansyaNet >= 0 ? '+' : ''}
+                  {formatPeso(reportSummary.alkansyaNet)}
+                </Text>
+              </View>
+              <View style={styles.reportRow}>
+                <Text style={styles.reportKey}>Goals Net (Month)</Text>
+                <Text style={styles.reportVal}>
+                  {reportSummary.goalsNet >= 0 ? '+' : ''}
+                  {formatPeso(reportSummary.goalsNet)}
+                </Text>
+              </View>
+              <View style={[styles.reportRow, { borderBottomWidth: 0 }]}>
+                <Text style={styles.reportKey}>Records Included</Text>
+                <Text style={styles.reportVal}>
+                  {reportSummary.monthExpenses.length + reportSummary.monthSavings.length} entries
+                </Text>
+              </View>
+            </View>
+
+            <TouchableOpacity
+              style={styles.reportPrimaryBtn}
+              onPress={handleExportCsv}
+              activeOpacity={0.85}
+            >
+              <Feather name="download" size={14} color={colors.solidBtnText} />
+              <Text style={styles.reportPrimaryText}>Export Spreadsheet (.csv)</Text>
+            </TouchableOpacity>
+
+            <View style={styles.reportBtnRow}>
+              <TouchableOpacity
+                style={styles.reportOutlineBtn}
+                onPress={handleShareReportText}
+                activeOpacity={0.75}
+              >
+                <Feather name="share-2" size={13} color={colors.textPrimary} />
+                <Text style={styles.reportOutlineText}>Share Text</Text>
+              </TouchableOpacity>
+              <TouchableOpacity
+                style={styles.reportOutlineBtn}
+                onPress={handleCopyReportText}
+                activeOpacity={0.75}
+              >
+                <Feather name="copy" size={13} color={colors.textPrimary} />
+                <Text style={styles.reportOutlineText}>Copy Text</Text>
+              </TouchableOpacity>
+            </View>
+          </View>
+        </View>
+      </Modal>
     </View>
   );
 }
@@ -903,6 +1101,150 @@ const makeStyles = (colors) =>
   StyleSheet.create({
     container: {
       flex: 1
+    },
+    exportBanner: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderHover,
+      borderRadius: 14,
+      padding: 12,
+      marginBottom: 12
+    },
+    exportIconBox: {
+      width: 32,
+      height: 32,
+      borderRadius: 9,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border,
+      alignItems: 'center',
+      justifyContent: 'center'
+    },
+    exportBannerTitle: {
+      fontSize: 13,
+      fontWeight: '700',
+      color: colors.textPrimary
+    },
+    exportBannerSub: {
+      fontSize: 11,
+      color: colors.textMuted,
+      marginTop: 1
+    },
+    reportBackdrop: {
+      flex: 1,
+      backgroundColor: colors.backdrop,
+      justifyContent: 'center',
+      paddingHorizontal: 20
+    },
+    reportCard: {
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.borderHover,
+      borderRadius: 20,
+      padding: 18
+    },
+    reportHeader: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      marginBottom: 14
+    },
+    reportTitle: {
+      fontSize: 17,
+      fontWeight: '800',
+      color: colors.textPrimary
+    },
+    monthNavRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      padding: 6,
+      marginBottom: 14
+    },
+    monthNavBtn: {
+      width: 32,
+      height: 32,
+      borderRadius: 8,
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      alignItems: 'center',
+      justifyContent: 'center'
+    },
+    monthNavLabel: {
+      fontSize: 14,
+      fontWeight: '800',
+      color: colors.textPrimary
+    },
+    reportPreview: {
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 12,
+      paddingHorizontal: 12,
+      marginBottom: 14
+    },
+    reportRow: {
+      flexDirection: 'row',
+      justifyContent: 'space-between',
+      alignItems: 'center',
+      paddingVertical: 9,
+      borderBottomWidth: 1,
+      borderBottomColor: colors.border
+    },
+    reportKey: {
+      fontSize: 12,
+      fontWeight: '600',
+      color: colors.textSecondary
+    },
+    reportVal: {
+      fontSize: 13,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      fontVariant: ['tabular-nums']
+    },
+    reportPrimaryBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 7,
+      backgroundColor: colors.solidBtnBg,
+      borderRadius: 11,
+      paddingVertical: 12,
+      marginBottom: 8
+    },
+    reportPrimaryText: {
+      fontSize: 13.5,
+      fontWeight: '800',
+      color: colors.solidBtnText
+    },
+    reportBtnRow: {
+      flexDirection: 'row',
+      gap: 8
+    },
+    reportOutlineBtn: {
+      flex: 1,
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'center',
+      gap: 6,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.borderHover,
+      borderRadius: 10,
+      paddingVertical: 10
+    },
+    reportOutlineText: {
+      fontSize: 12.5,
+      fontWeight: '700',
+      color: colors.textPrimary
     },
     content: {
       paddingHorizontal: 20,
