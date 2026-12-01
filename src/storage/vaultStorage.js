@@ -93,6 +93,7 @@ async function getDb() {
 
         CREATE TABLE IF NOT EXISTS vault_savings_goals (
           id TEXT PRIMARY KEY NOT NULL,
+          roomCode TEXT,
           title TEXT NOT NULL,
           targetAmount REAL NOT NULL DEFAULT 0,
           targetDate TEXT,
@@ -121,6 +122,9 @@ async function getDb() {
       `);
       try {
         await db.execAsync("ALTER TABLE vault_events ADD COLUMN notifyTime TEXT DEFAULT '09:00';");
+      } catch (e) {}
+      try {
+        await db.execAsync('ALTER TABLE vault_savings_goals ADD COLUMN roomCode TEXT;');
       } catch (e) {}
       return db;
     })();
@@ -188,6 +192,7 @@ function rowToEvent(row) {
 function rowToSavingsGoal(row) {
   return {
     id: row.id,
+    roomCode: row.roomCode || null,
     title: row.title || '',
     targetAmount: Number(row.targetAmount || 0),
     targetDate: row.targetDate || null,
@@ -579,10 +584,11 @@ export async function upsertSavingsGoal(goal) {
     const ts = new Date().toISOString();
     await db.runAsync(
       `INSERT OR REPLACE INTO vault_savings_goals (
-        id, title, targetAmount, targetDate, category, mode, myRole,
+        id, roomCode, title, targetAmount, targetDate, category, mode, myRole,
         ownerName, partnerName, note, createdAt, updatedAt
-      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+      ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
       goal.id,
+      goal.roomCode || null,
       goal.title || '',
       Number(goal.targetAmount || 0),
       goal.targetDate || null,
@@ -658,6 +664,32 @@ export async function deleteSavingsEntryById(id) {
   } catch (e) {}
 }
 
+export async function replaceEntriesForGoal(goalId, entries = []) {
+  if (!goalId) return;
+  try {
+    const db = await getDb();
+    const ts = new Date().toISOString();
+    await db.withTransactionAsync(async () => {
+      await db.runAsync('DELETE FROM vault_savings_entries WHERE goalId = ?', goalId);
+      for (const e of entries) {
+        await db.runAsync(
+          `INSERT OR REPLACE INTO vault_savings_entries (
+            id, goalId, kind, amount, byRole, byName, note, createdAt
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?)`,
+          e.id,
+          goalId,
+          e.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+          Number(e.amount || 0),
+          e.byRole === 'PARTNER' ? 'PARTNER' : 'OWNER',
+          e.byName || '',
+          e.note || '',
+          e.createdAt || ts
+        );
+      }
+    });
+  } catch (e) {}
+}
+
 export async function replaceAllSavings(goals = [], entries = []) {
   try {
     const db = await getDb();
@@ -668,10 +700,11 @@ export async function replaceAllSavings(goals = [], entries = []) {
       for (const g of goals) {
         await db.runAsync(
           `INSERT OR REPLACE INTO vault_savings_goals (
-            id, title, targetAmount, targetDate, category, mode, myRole,
+            id, roomCode, title, targetAmount, targetDate, category, mode, myRole,
             ownerName, partnerName, note, createdAt, updatedAt
-          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
           g.id,
+          g.roomCode || null,
           g.title || '',
           Number(g.targetAmount || 0),
           g.targetDate || null,

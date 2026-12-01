@@ -43,6 +43,7 @@ import {
   addSavingsEntry,
   addSavingsEntriesBatch,
   deleteSavingsEntryById,
+  replaceEntriesForGoal,
   replaceAllSavings,
   clearAllSavings,
   saveAcknowledgedAlerts,
@@ -72,6 +73,17 @@ import {
   computeOverallSavingsStats,
   extractSavingsTokenString
 } from './src/utils/savingsSync';
+import {
+  generateRoomCode,
+  extractRoomCode,
+  cloudRowToGoal,
+  pushGoalAndEntriesToCloud,
+  pushSharedEntryToCloud,
+  deleteSharedEntryFromCloud,
+  deleteSharedGoalFromCloud,
+  syncAllSharedGoalsFromCloud,
+  subscribeToSharedGoals
+} from './src/utils/supabaseSavings';
 import {
   configureNotifications,
   syncEventNotifications,
@@ -208,7 +220,16 @@ function AppShell({
   const [expenseModalTrigger, setExpenseModalTrigger] = useState(null);
   const [savingsModalTrigger, setSavingsModalTrigger] = useState(null);
   const [incomingSavingsSync, setIncomingSavingsSync] = useState(null);
+  const [cloudSyncStatus, setCloudSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'live' | 'offline'
   const [calendarModalTrigger, setCalendarModalTrigger] = useState(null);
+  const savingsGoalsRef = useRef(savingsGoals);
+  const savingsEntriesRef = useRef(savingsEntries);
+  useEffect(() => {
+    savingsGoalsRef.current = savingsGoals;
+  }, [savingsGoals]);
+  useEffect(() => {
+    savingsEntriesRef.current = savingsEntries;
+  }, [savingsEntries]);
 
   const [captureVisible, setCaptureVisible] = useState(false);
   const [captureItem, setCaptureItem] = useState(null);
@@ -323,14 +344,15 @@ function AppShell({
     [savingsGoals, savingsEntries]
   );
 
-  // Handle incoming deep links: secondbrain://savings?sync=SBV1_...
+  // Handle incoming deep links: secondbrain://savings?room=SBV-XXXXXX or ?sync=SBV1_...
   useEffect(() => {
     const handleIncomingUrl = (url) => {
       if (!url) return;
-      const token = extractSavingsTokenString(url);
-      if (token) {
+      const roomCode = extractRoomCode(url);
+      const legacyToken = extractSavingsTokenString(url);
+      if (roomCode || legacyToken) {
         setActiveSection('SAVINGS');
-        setIncomingSavingsSync(token);
+        setIncomingSavingsSync(roomCode || legacyToken);
       }
     };
 
@@ -457,29 +479,176 @@ function AppShell({
     showToast('Expenses reset');
   }, [setExpenses, showToast]);
 
+  const syncCloudSavingsNow = useCallback(
+    async (showFeedback = false) => {
+      const currentGoals = savingsGoalsRef.current || [];
+      const currentEntries = savingsEntriesRef.current || [];
+      const hasShared = currentGoals.some((g) => g && g.mode === 'TOGETHER' && g.roomCode);
+      if (!hasShared) return;
+
+      setCloudSyncStatus('syncing');
+      const res = await syncAllSharedGoalsFromCloud(currentGoals, currentEntries);
+      if (!res.ok) {
+        setCloudSyncStatus('offline');
+        if (showFeedback) showToast('Offline — will auto-sync when connected');
+        return;
+      }
+
+      if (res.updatedGoals.length > 0) {
+        const updatedMap = new Map(res.updatedGoals.map((g) => [g.id, g]));
+        setSavingsGoals((prev) => prev.map((g) => updatedMap.get(g.id) || g));
+        for (const g of res.updatedGoals) {
+          await upsertSavingsGoal(g);
+        }
+      }
+
+      const syncedGoalIds = Object.keys(res.goalEntriesMap || {});
+      if (syncedGoalIds.length > 0) {
+        const syncedSet = new Set(syncedGoalIds);
+        setSavingsEntries((prev) => {
+          const kept = prev.filter((e) => !syncedSet.has(e.goalId));
+          const fresh = syncedGoalIds.flatMap((gid) => res.goalEntriesMap[gid] || []);
+          return [...fresh, ...kept].sort((a, b) =>
+            (b.createdAt || '').localeCompare(a.createdAt || '')
+          );
+        });
+        for (const gid of syncedGoalIds) {
+          await replaceEntriesForGoal(gid, res.goalEntriesMap[gid] || []);
+        }
+      }
+
+      setCloudSyncStatus('live');
+      if (showFeedback) showToast('Save Together synced!');
+    },
+    [setSavingsGoals, setSavingsEntries, showToast]
+  );
+
+  // Sync shared goals on load, on entering Savings, and on app foreground
+  const sharedGoalIdsKey = useMemo(
+    () =>
+      savingsGoals
+        .filter((g) => g && g.mode === 'TOGETHER' && g.roomCode)
+        .map((g) => g.id)
+        .sort()
+        .join(','),
+    [savingsGoals]
+  );
+
+  useEffect(() => {
+    if (!isLoaded || !sharedGoalIdsKey) return;
+    syncCloudSavingsNow(false);
+  }, [isLoaded, sharedGoalIdsKey, activeSection === 'SAVINGS', syncCloudSavingsNow]);
+
+  useEffect(() => {
+    if (!isLoaded || !sharedGoalIdsKey) return;
+    const sub = AppState.addEventListener('change', (state) => {
+      if (state === 'active') syncCloudSavingsNow(false);
+    });
+    return () => sub.remove();
+  }, [isLoaded, sharedGoalIdsKey, syncCloudSavingsNow]);
+
+  // Live Supabase Realtime listener for Save Together goals
+  useEffect(() => {
+    if (!isLoaded || !sharedGoalIdsKey) {
+      setCloudSyncStatus('idle');
+      return;
+    }
+    const goalIds = sharedGoalIdsKey.split(',').filter(Boolean);
+    const unsubscribe = subscribeToSharedGoals(goalIds, {
+      onStatusChange: (status) => {
+        if (status === 'SUBSCRIBED') setCloudSyncStatus('live');
+        else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+          setCloudSyncStatus('offline');
+        }
+      },
+      onEntryUpsert: async (incomingEntry) => {
+        let isNew = false;
+        setSavingsEntries((prev) => {
+          const exists = prev.some((e) => e.id === incomingEntry.id);
+          if (exists) {
+            return prev.map((e) => (e.id === incomingEntry.id ? incomingEntry : e));
+          }
+          isNew = true;
+          return [incomingEntry, ...prev].sort((a, b) =>
+            (b.createdAt || '').localeCompare(a.createdAt || '')
+          );
+        });
+        await addSavingsEntry(incomingEntry);
+        if (isNew) {
+          const g = (savingsGoalsRef.current || []).find((x) => x.id === incomingEntry.goalId);
+          if (g && incomingEntry.byRole !== g.myRole) {
+            hapticNotify('success');
+            showToast(
+              `${incomingEntry.byName || 'Partner'} ${
+                incomingEntry.kind === 'WITHDRAW' ? 'withdrew' : 'saved'
+              } ₱${incomingEntry.amount} (${g.title})`
+            );
+          }
+        }
+      },
+      onEntryDelete: async (deletedEntryId) => {
+        setSavingsEntries((prev) => prev.filter((e) => e.id !== deletedEntryId));
+        await deleteSavingsEntryById(deletedEntryId);
+      },
+      onGoalUpdate: async (cloudRow) => {
+        const local = (savingsGoalsRef.current || []).find((g) => g.id === cloudRow.id);
+        if (!local) return;
+        const merged = cloudRowToGoal(cloudRow, local.myRole || 'OWNER');
+        setSavingsGoals((prev) => prev.map((g) => (g.id === merged.id ? merged : g)));
+        await upsertSavingsGoal(merged);
+      }
+    });
+    return unsubscribe;
+  }, [isLoaded, sharedGoalIdsKey, setSavingsEntries, setSavingsGoals, showToast]);
+
   const handleSaveSavingsGoal = useCallback(
     async (savedGoal) => {
+      const normalized =
+        savedGoal.mode === 'TOGETHER'
+          ? { ...savedGoal, roomCode: savedGoal.roomCode || generateRoomCode() }
+          : savedGoal;
+
       setSavingsGoals((prev) => {
-        const idx = prev.findIndex((g) => g.id === savedGoal.id);
+        const idx = prev.findIndex((g) => g.id === normalized.id);
         if (idx >= 0) {
           const next = [...prev];
-          next[idx] = savedGoal;
+          next[idx] = normalized;
           return next;
         }
-        return [savedGoal, ...prev];
+        return [normalized, ...prev];
       });
-      await upsertSavingsGoal(savedGoal);
-      showToast(`Saved goal "${savedGoal.title}"`);
+      await upsertSavingsGoal(normalized);
+
+      if (normalized.mode === 'TOGETHER') {
+        const res = await pushGoalAndEntriesToCloud(normalized, savingsEntriesRef.current || []);
+        if (res.ok) {
+          setCloudSyncStatus('live');
+          showToast(`Saved & synced! Code: ${normalized.roomCode}`);
+        } else {
+          setCloudSyncStatus('offline');
+          showToast(`Saved locally (${normalized.roomCode} will sync online)`);
+        }
+      } else {
+        showToast(`Saved goal "${normalized.title}"`);
+      }
     },
     [setSavingsGoals, showToast]
   );
 
   const handleDeleteSavingsGoal = useCallback(
     async (goalId) => {
+      const target = (savingsGoalsRef.current || []).find((g) => g.id === goalId);
       setSavingsGoals((prev) => prev.filter((g) => g.id !== goalId));
       setSavingsEntries((prev) => prev.filter((e) => e.goalId !== goalId));
       await deleteSavingsGoalById(goalId);
-      showToast('Savings goal deleted');
+      if (target?.mode === 'TOGETHER' && target.myRole === 'OWNER') {
+        await deleteSharedGoalFromCloud(goalId);
+      }
+      showToast(
+        target?.mode === 'TOGETHER' && target.myRole === 'PARTNER'
+          ? 'Left shared savings goal'
+          : 'Savings goal deleted'
+      );
     },
     [setSavingsGoals, setSavingsEntries, showToast]
   );
@@ -495,6 +664,11 @@ function AppShell({
           prev.map((g) => (g.id === updatedGoal.id ? updatedGoal : g))
         );
         await upsertSavingsGoal(updatedGoal);
+
+        if (updatedGoal.mode === 'TOGETHER') {
+          const res = await pushSharedEntryToCloud(entry);
+          if (!res.ok) setCloudSyncStatus('offline');
+        }
       }
       showToast(
         entry.kind === 'WITHDRAW'
@@ -507,11 +681,53 @@ function AppShell({
 
   const handleDeleteSavingsEntry = useCallback(
     async (entryId) => {
+      const targetEntry = (savingsEntriesRef.current || []).find((e) => e.id === entryId);
+      const parentGoal = targetEntry
+        ? (savingsGoalsRef.current || []).find((g) => g.id === targetEntry.goalId)
+        : null;
+
       setSavingsEntries((prev) => prev.filter((e) => e.id !== entryId));
       await deleteSavingsEntryById(entryId);
+      if (parentGoal?.mode === 'TOGETHER') {
+        await deleteSharedEntryFromCloud(entryId);
+      }
       showToast('Savings entry removed');
     },
     [setSavingsEntries, showToast]
+  );
+
+  const handleJoinCloudSavingsGoal = useCallback(
+    async (cloudGoal, cloudEntries = []) => {
+      if (!cloudGoal?.id) return;
+      const existing = (savingsGoalsRef.current || []).find((g) => g.id === cloudGoal.id);
+      const joinedGoal = {
+        ...cloudGoal,
+        mode: 'TOGETHER',
+        myRole: existing?.myRole || 'PARTNER'
+      };
+
+      setSavingsGoals((prev) => {
+        const idx = prev.findIndex((g) => g.id === joinedGoal.id);
+        if (idx >= 0) {
+          const next = [...prev];
+          next[idx] = joinedGoal;
+          return next;
+        }
+        return [joinedGoal, ...prev];
+      });
+      setSavingsEntries((prev) => {
+        const others = prev.filter((e) => e.goalId !== joinedGoal.id);
+        return [...cloudEntries, ...others].sort((a, b) =>
+          (b.createdAt || '').localeCompare(a.createdAt || '')
+        );
+      });
+
+      await upsertSavingsGoal(joinedGoal);
+      await replaceEntriesForGoal(joinedGoal.id, cloudEntries);
+      setCloudSyncStatus('live');
+      showToast(`Joined "${joinedGoal.title}" — Live Sync Active!`);
+    },
+    [setSavingsGoals, setSavingsEntries, showToast]
   );
 
   const handleMergeSharedSavingsGoal = useCallback(
@@ -1144,10 +1360,13 @@ function AppShell({
         <SavingsSection
           goals={savingsGoals}
           entries={savingsEntries}
+          cloudSyncStatus={cloudSyncStatus}
+          onManualSync={() => syncCloudSavingsNow(true)}
           onSaveGoal={handleSaveSavingsGoal}
           onDeleteGoal={handleDeleteSavingsGoal}
           onAddEntry={handleAddSavingsEntry}
           onDeleteEntry={handleDeleteSavingsEntry}
+          onJoinCloudGoal={handleJoinCloudSavingsGoal}
           onMergeSharedGoal={handleMergeSharedSavingsGoal}
           externalAddTrigger={savingsModalTrigger}
           onExternalTriggerHandled={() => setSavingsModalTrigger(null)}

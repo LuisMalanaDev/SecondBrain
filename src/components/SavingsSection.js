@@ -15,7 +15,8 @@ import {
   KeyboardAvoidingView,
   Platform,
   Alert,
-  Share
+  Share,
+  ActivityIndicator
 } from 'react-native';
 import { Feather } from '@expo/vector-icons';
 import { useSafeAreaInsets } from 'react-native-safe-area-context';
@@ -38,14 +39,20 @@ import {
   computeAlkansyaStats,
   computeSavingsGoalStats,
   computeOverallSavingsStats,
-  buildSavingsInviteLink,
-  buildSavingsShareMessage,
   containsSavingsToken,
   extractAndDecodeSavingsToken,
   previewSavingsMerge
 } from '../utils/savingsSync';
+import {
+  generateRoomCode,
+  extractRoomCode,
+  containsRoomCode,
+  buildRoomInviteMessage,
+  fetchSharedGoalByRoomCode
+} from '../utils/supabaseSavings';
 import DatePickerModal from './DatePickerModal';
 import PaginationBar from './PaginationBar';
+import PulseDot from './PulseDot';
 
 const GOAL_CATEGORIES = ['Wishlist', 'Travel', 'Date Fund', 'Tech', 'Emergency', 'Gift', 'Other'];
 const TARGET_PRESETS = [1000, 3000, 5000, 10000, 25000, 50000];
@@ -65,10 +72,13 @@ const LEDGER_PAGE_SIZE = 8;
 export default function SavingsSection({
   goals = [],
   entries = [],
+  cloudSyncStatus = 'idle',
+  onManualSync,
   onSaveGoal,
   onDeleteGoal,
   onAddEntry,
   onDeleteEntry,
+  onJoinCloudGoal,
   onMergeSharedGoal,
   externalAddTrigger = null,
   onExternalTriggerHandled,
@@ -121,19 +131,21 @@ export default function SavingsSection({
   // Invite / Share Partner Sheet
   const [inviteGoalId, setInviteGoalId] = useState(null);
 
-  // Join / Sync Code Modal
+  // Join / Sync Code Modal (Live Supabase Room Code + legacy SBV1_ fallback)
   const [joinModalOpen, setJoinModalOpen] = useState(false);
   const [joinInput, setJoinInput] = useState('');
   const [joinError, setJoinError] = useState('');
+  const [joinLoading, setJoinLoading] = useState(false);
+  const [cloudLookup, setCloudLookup] = useState(null); // { goal, entries, stats }
 
   const todayKey = toLocalDateKey(new Date());
   const yestKey = addDaysToDateKey(todayKey, -1);
 
-  // Check clipboard when opening Savings section for any Save Together invite code
+  // Check clipboard when opening Savings section for any Save Together room code
   useEffect(() => {
     Clipboard.getStringAsync()
       .then((clip) => {
-        if (clip && containsSavingsToken(clip)) {
+        if (clip && (containsRoomCode(clip) || containsSavingsToken(clip))) {
           setClipboardToken(clip);
         } else {
           setClipboardToken(null);
@@ -158,7 +170,12 @@ export default function SavingsSection({
     setActiveTab('GOALS');
     setJoinInput(incomingSyncToken);
     setJoinError('');
+    setCloudLookup(null);
     setJoinModalOpen(true);
+    const code = extractRoomCode(incomingSyncToken);
+    if (code) {
+      lookupCloudRoom(code);
+    }
     onIncomingSyncHandled && onIncomingSyncHandled();
   }, [incomingSyncToken]);
 
@@ -320,13 +337,15 @@ export default function SavingsSection({
 
     const existing = editingGoalId ? goals.find((g) => g.id === editingGoalId) : null;
     const ts = nowIso();
+    const isTogetherMode = goalMode === 'TOGETHER';
     const savedGoal = {
       id: editingGoalId || makeId('sav'),
+      roomCode: isTogetherMode ? existing?.roomCode || generateRoomCode() : existing?.roomCode || null,
       title,
       targetAmount: Math.round(targetNum * 100) / 100,
       targetDate: goalTargetDate || null,
       category: goalCategory || 'Wishlist',
-      mode: goalMode === 'TOGETHER' ? 'TOGETHER' : 'SOLO',
+      mode: isTogetherMode ? 'TOGETHER' : 'SOLO',
       myRole: existing?.myRole || 'OWNER',
       ownerName: ownerName.trim() || 'Me',
       partnerName: partnerName.trim() || 'GF',
@@ -449,7 +468,7 @@ export default function SavingsSection({
 
   async function handleShareInvite(goal) {
     hapticTap('medium');
-    const message = buildSavingsShareMessage(goal, entries);
+    const message = buildRoomInviteMessage(goal, entries);
     try {
       await Share.share({
         title: `Save Together: ${goal.title}`,
@@ -458,19 +477,19 @@ export default function SavingsSection({
     } catch (e) {}
   }
 
-  async function handleCopyInviteLink(goal) {
+  async function handleCopyRoomCode(goal) {
     hapticTap('light');
-    const { deepLink } = buildSavingsInviteLink(goal, entries);
+    if (!goal.roomCode) return;
     try {
-      await Clipboard.setStringAsync(deepLink);
+      await Clipboard.setStringAsync(goal.roomCode);
       hapticNotify('success');
-      onShowToast && onShowToast('Invite / Sync link copied!');
+      onShowToast && onShowToast(`Copied invite code: ${goal.roomCode}`);
     } catch (e) {}
   }
 
   async function handleCopyFullInviteMessage(goal) {
     hapticTap('light');
-    const msg = buildSavingsShareMessage(goal, entries);
+    const msg = buildRoomInviteMessage(goal, entries);
     try {
       await Clipboard.setStringAsync(msg);
       hapticNotify('success');
@@ -478,21 +497,48 @@ export default function SavingsSection({
     } catch (e) {}
   }
 
+  async function lookupCloudRoom(rawText) {
+    const code = extractRoomCode(rawText);
+    if (!code) {
+      setJoinError('Enter a valid invite code (e.g. SBV-K7M4P2).');
+      return;
+    }
+    setJoinLoading(true);
+    setJoinError('');
+    setCloudLookup(null);
+    const res = await fetchSharedGoalByRoomCode(code);
+    setJoinLoading(false);
+    if (!res.ok) {
+      hapticNotify('error');
+      setJoinError(res.error || 'Could not find that goal.');
+      return;
+    }
+    hapticNotify('success');
+    setCloudLookup({
+      goal: res.goal,
+      entries: res.entries,
+      stats: computeSavingsGoalStats(res.goal, res.entries)
+    });
+  }
+
   async function handleOpenJoinModal(prefill = '') {
     hapticTap('light');
     setJoinError('');
-    if (prefill) {
-      setJoinInput(prefill);
-    } else {
-      setJoinInput('');
+    setCloudLookup(null);
+    let initial = prefill;
+    if (!initial) {
       try {
         const clip = await Clipboard.getStringAsync();
-        if (clip && containsSavingsToken(clip)) {
-          setJoinInput(clip);
+        if (clip && (containsRoomCode(clip) || containsSavingsToken(clip))) {
+          initial = extractRoomCode(clip) || clip;
         }
       } catch (e) {}
     }
+    setJoinInput(initial || '');
     setJoinModalOpen(true);
+    if (initial && extractRoomCode(initial)) {
+      lookupCloudRoom(initial);
+    }
   }
 
   async function handlePasteIntoJoin() {
@@ -500,8 +546,13 @@ export default function SavingsSection({
     try {
       const clip = await Clipboard.getStringAsync();
       if (clip) {
-        setJoinInput(clip);
+        const extracted = extractRoomCode(clip) || clip;
+        setJoinInput(extracted);
         setJoinError('');
+        setCloudLookup(null);
+        if (extractRoomCode(extracted)) {
+          lookupCloudRoom(extracted);
+        }
       } else {
         setJoinError('Clipboard is empty.');
       }
@@ -511,18 +562,31 @@ export default function SavingsSection({
   }
 
   async function handleConfirmJoinMerge() {
-    if (!decodedJoinPreview?.ok) {
-      hapticNotify('error');
-      setJoinError(decodedJoinPreview?.error || 'Paste a valid Save Together invite link.');
+    if (cloudLookup?.goal) {
+      hapticNotify('success');
+      await onJoinCloudGoal?.(cloudLookup.goal, cloudLookup.entries || []);
+      setJoinModalOpen(false);
+      setJoinInput('');
+      setCloudLookup(null);
+      setClipboardToken(null);
       return;
     }
-
-    const { mergeInfo } = decodedJoinPreview;
-    hapticNotify('success');
-    await onMergeSharedGoal?.(mergeInfo);
-    setJoinModalOpen(false);
-    setJoinInput('');
-    setClipboardToken(null);
+    if (decodedJoinPreview?.ok) {
+      const { mergeInfo } = decodedJoinPreview;
+      hapticNotify('success');
+      await onMergeSharedGoal?.(mergeInfo);
+      setJoinModalOpen(false);
+      setJoinInput('');
+      setClipboardToken(null);
+      return;
+    }
+    const code = extractRoomCode(joinInput);
+    if (code) {
+      await lookupCloudRoom(code);
+      return;
+    }
+    hapticNotify('error');
+    setJoinError('Enter your partner’s 6-character Invite Code (e.g. SBV-K7M4P2).');
   }
 
   function getRoleDisplayLabel(goal, role) {
@@ -778,7 +842,7 @@ export default function SavingsSection({
         {/* ==================== GOALS TAB (SOLO & SAVE TOGETHER) ==================== */}
         {activeTab === 'GOALS' && (
           <>
-            <View style={[styles.heroActions, { marginBottom: 12 }]}>
+            <View style={[styles.heroActions, { marginBottom: 10 }]}>
               <TouchableOpacity
                 style={styles.primaryBtn}
                 onPress={() => openCreateGoalModal('SOLO')}
@@ -793,10 +857,46 @@ export default function SavingsSection({
                 onPress={() => handleOpenJoinModal()}
                 activeOpacity={0.75}
               >
-                <Feather name="link-2" size={14} color={colors.textPrimary} />
-                <Text style={styles.outlineBtnText}>Join / Sync</Text>
+                <Feather name="users" size={14} color={colors.textPrimary} />
+                <Text style={styles.outlineBtnText}>Join Code</Text>
               </TouchableOpacity>
             </View>
+
+            {overallStats.togetherCount > 0 && (
+              <View style={styles.syncStatusBar}>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
+                  <PulseDot
+                    color={
+                      cloudSyncStatus === 'live'
+                        ? colors.success
+                        : cloudSyncStatus === 'syncing'
+                        ? colors.warning
+                        : colors.textMuted
+                    }
+                    size={6}
+                    active={cloudSyncStatus === 'live' || cloudSyncStatus === 'syncing'}
+                  />
+                  <Text style={styles.syncStatusText}>
+                    {cloudSyncStatus === 'live'
+                      ? 'Save Together Live Sync Active'
+                      : cloudSyncStatus === 'syncing'
+                      ? 'Syncing with partner...'
+                      : 'Offline mode — will sync when online'}
+                  </Text>
+                </View>
+                <TouchableOpacity
+                  onPress={() => {
+                    hapticTap('light');
+                    onManualSync?.();
+                  }}
+                  hitSlop={8}
+                  style={styles.syncNowBtn}
+                >
+                  <Feather name="refresh-cw" size={11} color={colors.textSecondary} />
+                  <Text style={styles.syncNowText}>Sync</Text>
+                </TouchableOpacity>
+              </View>
+            )}
 
             {/* Filter Chips */}
             {goals.length > 0 && (
@@ -886,7 +986,11 @@ export default function SavingsSection({
                               color={colors.textSecondary}
                             />
                             <Text style={styles.badgeText}>
-                              {isTogether ? 'SAVE TOGETHER' : 'SOLO'}
+                              {isTogether
+                                ? goal.roomCode
+                                  ? `TOGETHER · ${goal.roomCode}`
+                                  : 'SAVE TOGETHER'
+                                : 'SOLO'}
                             </Text>
                           </View>
                           {goal.category ? (
@@ -992,7 +1096,7 @@ export default function SavingsSection({
                             activeOpacity={0.75}
                           >
                             <Feather name="share-2" size={12} color={colors.textPrimary} />
-                            <Text style={styles.cardOutlineBtnText}>Invite / Sync</Text>
+                            <Text style={styles.cardOutlineBtnText}>Invite Code</Text>
                           </TouchableOpacity>
                         )}
                       </View>
@@ -1205,7 +1309,7 @@ export default function SavingsSection({
                     </View>
                   </View>
                   <Text style={styles.togetherHint}>
-                    100% offline: after saving, tap "Invite / Sync" to send an invite link on Messenger. Both phones smart-merge contributions with zero server needed.
+                    Live automatic sync: after creating this goal, you’ll get a short 6-character Invite Code (e.g. SBV-K7M4P2). Your GF enters it once and both phones update automatically in real time!
                   </Text>
                 </View>
               )}
@@ -1736,7 +1840,7 @@ export default function SavingsSection({
             {activeInviteGoal && (
               <>
                 <View style={styles.sheetHeader}>
-                  <Text style={styles.sheetTitle}>Invite / Sync Partner</Text>
+                  <Text style={styles.sheetTitle}>Save Together Invite Code</Text>
                   <TouchableOpacity
                     onPress={() => setInviteGoalId(null)}
                     style={styles.closeBtn}
@@ -1748,11 +1852,21 @@ export default function SavingsSection({
 
                 <Text style={styles.inviteGoalName}>{activeInviteGoal.title}</Text>
                 <Text style={styles.inviteDesc}>
-                  Send this 100% offline invite link to{' '}
-                  {activeInviteGoal.partnerName || 'your partner'} via Messenger, Viber, or SMS.
-                  When they tap it (or copy & tap Join / Sync in SecondBrain), both of your
-                  savings logs smart-merge automatically with zero duplicates!
+                  Share this code with {activeInviteGoal.partnerName || 'your partner'} ONCE.
+                  After they join, every deposit or withdrawal syncs automatically in real time —
+                  no need to send codes again!
                 </Text>
+
+                <TouchableOpacity
+                  style={styles.roomCodeBox}
+                  onPress={() => handleCopyRoomCode(activeInviteGoal)}
+                  activeOpacity={0.75}
+                >
+                  <Text style={styles.roomCodeLabel}>INVITE CODE (TAP TO COPY)</Text>
+                  <Text style={styles.roomCodeBig}>
+                    {activeInviteGoal.roomCode || 'SAVING...'}
+                  </Text>
+                </TouchableOpacity>
 
                 <View style={styles.inviteStatsBox}>
                   <Text style={styles.inviteStatLine}>
@@ -1761,8 +1875,7 @@ export default function SavingsSection({
                   </Text>
                   <Text style={styles.inviteStatSub}>
                     {activeInviteGoal.ownerName}: {formatPeso(activeInviteGoal.stats.ownerSaved)} ·{' '}
-                    {activeInviteGoal.partnerName}: {formatPeso(activeInviteGoal.stats.partnerSaved)} ·{' '}
-                    {activeInviteGoal.stats.entryCount} entries included
+                    {activeInviteGoal.partnerName}: {formatPeso(activeInviteGoal.stats.partnerSaved)}
                   </Text>
                 </View>
 
@@ -1773,24 +1886,24 @@ export default function SavingsSection({
                 >
                   <View style={{ flexDirection: 'row', alignItems: 'center', gap: 7 }}>
                     <Feather name="share-2" size={14} color={colors.solidBtnText} />
-                    <Text style={styles.saveBtnText}>Share Invite / Sync Update</Text>
+                    <Text style={styles.saveBtnText}>Share Invite via Messenger</Text>
                   </View>
                 </TouchableOpacity>
 
                 <View style={[styles.rowGap, { marginTop: 10 }]}>
                   <TouchableOpacity
                     style={[styles.outlineBtn, { flex: 1 }]}
-                    onPress={() => handleCopyFullInviteMessage(activeInviteGoal)}
+                    onPress={() => handleCopyRoomCode(activeInviteGoal)}
                   >
                     <Feather name="copy" size={13} color={colors.textPrimary} />
-                    <Text style={styles.outlineBtnText}>Copy Message</Text>
+                    <Text style={styles.outlineBtnText}>Copy Code</Text>
                   </TouchableOpacity>
                   <TouchableOpacity
                     style={[styles.outlineBtn, { flex: 1 }]}
-                    onPress={() => handleCopyInviteLink(activeInviteGoal)}
+                    onPress={() => handleCopyFullInviteMessage(activeInviteGoal)}
                   >
-                    <Feather name="link-2" size={13} color={colors.textPrimary} />
-                    <Text style={styles.outlineBtnText}>Copy Link Only</Text>
+                    <Feather name="message-square" size={13} color={colors.textPrimary} />
+                    <Text style={styles.outlineBtnText}>Copy Message</Text>
                   </TouchableOpacity>
                 </View>
               </>
@@ -1812,7 +1925,7 @@ export default function SavingsSection({
         >
           <View style={[styles.sheet, { paddingBottom: Math.max(18, insets.bottom + 8) }]}>
             <View style={styles.sheetHeader}>
-              <Text style={styles.sheetTitle}>Join / Sync Partner Goal</Text>
+              <Text style={styles.sheetTitle}>Join Save Together Goal</Text>
               <TouchableOpacity
                 onPress={() => setJoinModalOpen(false)}
                 style={styles.closeBtn}
@@ -1824,86 +1937,115 @@ export default function SavingsSection({
 
             <ScrollView keyboardShouldPersistTaps="handled" showsVerticalScrollIndicator={false}>
               <Text style={styles.inviteDesc}>
-                Paste the invite message or `secondbrain://savings?sync=...` link your partner sent
-                you. Your existing deposits stay safe and new ones merge automatically.
+                Enter the 6-character Invite Code your partner shared (e.g. SBV-K7M4P2). You only
+                need to join once — all deposits sync automatically in real time!
               </Text>
 
               <View style={styles.joinHeaderRow}>
-                <Text style={styles.label}>INVITE LINK OR MESSAGE</Text>
+                <Text style={styles.label}>INVITE CODE</Text>
                 <TouchableOpacity style={styles.pasteBtn} onPress={handlePasteIntoJoin}>
                   <Text style={styles.pasteBtnText}>Paste</Text>
                 </TouchableOpacity>
               </View>
 
-              <TextInput
-                style={[styles.input, styles.multiInput]}
-                multiline
-                placeholder="Paste Messenger invite message or SBV1_... code here"
-                placeholderTextColor={colors.textMuted}
-                value={joinInput}
-                onChangeText={(t) => {
-                  setJoinInput(t);
-                  setJoinError('');
-                }}
-              />
+              <View style={[styles.rowGap, { marginBottom: 14 }]}>
+                <TextInput
+                  style={[
+                    styles.input,
+                    {
+                      flex: 1,
+                      marginBottom: 0,
+                      fontWeight: '700',
+                      letterSpacing: 1
+                    }
+                  ]}
+                  autoCapitalize="characters"
+                  autoCorrect={false}
+                  placeholder="SBV-K7M4P2"
+                  placeholderTextColor={colors.textMuted}
+                  value={joinInput}
+                  onChangeText={(t) => {
+                    setJoinInput(t);
+                    setJoinError('');
+                    setCloudLookup(null);
+                  }}
+                />
+                <TouchableOpacity
+                  style={styles.findBtn}
+                  onPress={() => lookupCloudRoom(joinInput)}
+                  disabled={joinLoading}
+                >
+                  {joinLoading ? (
+                    <ActivityIndicator size="small" color={colors.solidBtnText} />
+                  ) : (
+                    <Text style={styles.findBtnText}>Find</Text>
+                  )}
+                </TouchableOpacity>
+              </View>
 
-              {decodedJoinPreview?.ok && (
+              {cloudLookup?.goal && (
                 <View style={styles.mergePreviewCard}>
                   <View style={styles.mergeBadge}>
-                    <Feather name="check-circle" size={12} color={colors.success} />
+                    <Feather name="wifi" size={12} color={colors.success} />
                     <Text style={styles.mergeBadgeText}>
-                      {decodedJoinPreview.mergeInfo.isNewGoal
-                        ? 'NEW SAVE TOGETHER INVITE'
-                        : 'SMART-MERGE SYNC READY'}
+                      LIVE GOAL FOUND · {cloudLookup.goal.roomCode}
                     </Text>
                   </View>
 
-                  <Text style={styles.mergeGoalTitle}>
-                    {decodedJoinPreview.mergeInfo.mergedGoal.title}
+                  <Text style={styles.mergeGoalTitle}>{cloudLookup.goal.title}</Text>
+                  <Text style={styles.mergeMeta}>
+                    Partners: {cloudLookup.goal.ownerName} & {cloudLookup.goal.partnerName}
                   </Text>
                   <Text style={styles.mergeMeta}>
-                    Partners: {decodedJoinPreview.mergeInfo.mergedGoal.ownerName} &{' '}
-                    {decodedJoinPreview.mergeInfo.mergedGoal.partnerName}
-                  </Text>
-                  <Text style={styles.mergeMeta}>
-                    {decodedJoinPreview.mergeInfo.isNewGoal
-                      ? `Will add goal with ${decodedJoinPreview.mergeInfo.newEntriesCount} saved entries`
-                      : decodedJoinPreview.mergeInfo.newEntriesCount > 0
-                      ? `+${decodedJoinPreview.mergeInfo.newEntriesCount} new ${
-                          decodedJoinPreview.mergeInfo.newEntriesCount === 1 ? 'entry' : 'entries'
-                        } (${decodedJoinPreview.mergeInfo.newEntriesNet >= 0 ? '+' : ''}${formatPeso(
-                          decodedJoinPreview.mergeInfo.newEntriesNet
-                        )})`
-                      : 'All entries are already up to date!'}
+                    {cloudLookup.entries.length}{' '}
+                    {cloudLookup.entries.length === 1 ? 'deposit' : 'deposits'} synced
                   </Text>
                   <Text style={styles.mergeTotal}>
-                    Combined Total:{' '}
-                    {formatPeso(decodedJoinPreview.mergeInfo.statsAfter.savedAmount)} /{' '}
-                    {formatPeso(decodedJoinPreview.mergeInfo.mergedGoal.targetAmount)} (
-                    {decodedJoinPreview.mergeInfo.statsAfter.progressPct}%)
+                    Saved: {formatPeso(cloudLookup.stats.savedAmount)} /{' '}
+                    {formatPeso(cloudLookup.goal.targetAmount)} ({cloudLookup.stats.progressPct}%)
                   </Text>
                 </View>
               )}
 
-              {(joinError || (joinInput.trim() && decodedJoinPreview && !decodedJoinPreview.ok)) && (
-                <Text style={styles.errorText}>
-                  {joinError || decodedJoinPreview?.error}
-                </Text>
+              {!cloudLookup && decodedJoinPreview?.ok && (
+                <View style={styles.mergePreviewCard}>
+                  <View style={styles.mergeBadge}>
+                    <Feather name="check-circle" size={12} color={colors.success} />
+                    <Text style={styles.mergeBadgeText}>OFFLINE INVITE CODE DETECTED</Text>
+                  </View>
+                  <Text style={styles.mergeGoalTitle}>
+                    {decodedJoinPreview.mergeInfo.mergedGoal.title}
+                  </Text>
+                  <Text style={styles.mergeTotal}>
+                    Combined Total:{' '}
+                    {formatPeso(decodedJoinPreview.mergeInfo.statsAfter.savedAmount)} /{' '}
+                    {formatPeso(decodedJoinPreview.mergeInfo.mergedGoal.targetAmount)}
+                  </Text>
+                </View>
               )}
+
+              {joinError ? <Text style={styles.errorText}>{joinError}</Text> : null}
 
               <TouchableOpacity
                 style={[
                   styles.saveBtn,
-                  !decodedJoinPreview?.ok && { opacity: 0.45 }
+                  !cloudLookup?.goal && !decodedJoinPreview?.ok && !extractRoomCode(joinInput) && {
+                    opacity: 0.45
+                  }
                 ]}
-                disabled={!decodedJoinPreview?.ok}
+                disabled={
+                  joinLoading ||
+                  (!cloudLookup?.goal && !decodedJoinPreview?.ok && !extractRoomCode(joinInput))
+                }
                 onPress={handleConfirmJoinMerge}
                 activeOpacity={0.85}
               >
                 <Text style={styles.saveBtnText}>
-                  {decodedJoinPreview?.mergeInfo?.isNewGoal
-                    ? 'Join Save Together Goal'
-                    : 'Merge & Sync Savings'}
+                  {cloudLookup?.goal
+                    ? 'Join & Enable Live Sync'
+                    : decodedJoinPreview?.ok
+                    ? 'Merge Offline Code'
+                    : 'Find Shared Goal'}
                 </Text>
               </TouchableOpacity>
               <View style={{ height: 22 }} />
@@ -2772,5 +2914,76 @@ const makeStyles = (colors) =>
       color: colors.textPrimary,
       marginTop: 4,
       fontVariant: ['tabular-nums']
+    },
+    syncStatusBar: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      justifyContent: 'space-between',
+      backgroundColor: colors.surface,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 11,
+      paddingHorizontal: 12,
+      paddingVertical: 8,
+      marginBottom: 12
+    },
+    syncStatusText: {
+      fontSize: 11.5,
+      fontWeight: '600',
+      color: colors.textSecondary
+    },
+    syncNowBtn: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 4,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 6,
+      paddingHorizontal: 8,
+      paddingVertical: 4
+    },
+    syncNowText: {
+      fontSize: 11,
+      fontWeight: '700',
+      color: colors.textPrimary
+    },
+    roomCodeBox: {
+      backgroundColor: colors.background,
+      borderWidth: 1,
+      borderColor: colors.borderHover,
+      borderRadius: 12,
+      paddingVertical: 14,
+      paddingHorizontal: 12,
+      alignItems: 'center',
+      marginBottom: 12
+    },
+    roomCodeLabel: {
+      fontSize: 9.5,
+      fontWeight: '700',
+      color: colors.textMuted,
+      letterSpacing: 0.8,
+      marginBottom: 4
+    },
+    roomCodeBig: {
+      fontSize: 24,
+      fontWeight: '800',
+      color: colors.textPrimary,
+      letterSpacing: 2.5,
+      fontFamily: Platform.OS === 'ios' ? 'Menlo' : 'monospace'
+    },
+    findBtn: {
+      backgroundColor: colors.solidBtnBg,
+      borderRadius: 10,
+      paddingHorizontal: 16,
+      paddingVertical: 12,
+      alignItems: 'center',
+      justifyContent: 'center',
+      minWidth: 66
+    },
+    findBtnText: {
+      fontSize: 13,
+      fontWeight: '800',
+      color: colors.solidBtnText
     }
   });

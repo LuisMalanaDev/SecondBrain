@@ -63,7 +63,7 @@ const FEATURE_GUIDE = [
     title: 'Savings (Alkansya & Goals)',
     icon: 'target',
     summary:
-      'Keep a simple Alkansya piggy bank separate from specific buying Goals — plus optional Save Together with offline Messenger sync links.'
+      'Keep an offline Alkansya piggy bank separate from buying Goals — plus optional Save Together with automatic real-time partner sync via a short invite code.'
   },
   {
     id: 'ANALYTICS',
