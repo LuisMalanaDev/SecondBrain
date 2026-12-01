@@ -66,6 +66,13 @@ const FEATURE_GUIDE = [
       'Keep an offline Alkansya piggy bank separate from buying Goals — plus optional Save Together with automatic real-time partner sync via a short invite code.'
   },
   {
+    id: 'PARTNER',
+    title: 'Partner Finance Helper (Optional)',
+    icon: 'users',
+    summary:
+      'Optionally pair with your partner so they can help log your Expenses, Budget Limits & Savings remotely — while Notes, Passwords & Photos stay 100% private.'
+  },
+  {
     id: 'ANALYTICS',
     title: 'Spending Analytics',
     icon: 'bar-chart-2',

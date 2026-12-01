@@ -177,6 +177,7 @@ export function filterItems(items, { query = '', category = 'NOTE' }) {
         category !== 'HOME' &&
         category !== 'EXPENSES' &&
         category !== 'SAVINGS' &&
+        category !== 'PARTNER' &&
         category !== 'ANALYTICS' &&
         category !== 'CALENDAR'
       ) {

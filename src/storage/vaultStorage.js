@@ -337,6 +337,7 @@ export async function loadVaultState() {
       metaSettings,
       metaAck,
       metaCompanion,
+      metaPartnerPair,
       pinCode
     ] = await Promise.all([
       db.getAllAsync('SELECT * FROM vault_items ORDER BY isPinned DESC, updatedAt DESC'),
@@ -348,6 +349,7 @@ export async function loadVaultState() {
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'settings'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'acknowledged_alerts'),
       db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'companion_state'),
+      db.getFirstAsync('SELECT value FROM vault_meta WHERE key = ?', 'partner_pair_state'),
       getPinFromSecureStore()
     ]);
 
@@ -394,6 +396,16 @@ export async function loadVaultState() {
       } catch (e) {}
     }
 
+    let partnerPairState = null;
+    if (metaPartnerPair?.value) {
+      try {
+        const parsedPair = JSON.parse(metaPartnerPair.value);
+        if (parsedPair && typeof parsedPair === 'object') {
+          partnerPairState = parsedPair;
+        }
+      } catch (e) {}
+    }
+
     return {
       items,
       expenses,
@@ -403,6 +415,7 @@ export async function loadVaultState() {
       debts,
       acknowledgedAlerts,
       companionState,
+      partnerPairState,
       pinCode,
       settings
     };
@@ -416,6 +429,7 @@ export async function loadVaultState() {
       debts: [],
       acknowledgedAlerts: {},
       companionState: null,
+      partnerPairState: null,
       pinCode: null,
       settings: { ...DEFAULT_SETTINGS }
     };
@@ -879,6 +893,21 @@ export async function saveCompanionState(companionState = {}) {
       'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)',
       'companion_state',
       JSON.stringify(companionState)
+    );
+  } catch (e) {}
+}
+
+export async function savePartnerPairState(partnerPairState = null) {
+  try {
+    const db = await getDb();
+    if (!partnerPairState) {
+      await db.runAsync('DELETE FROM vault_meta WHERE key = ?', 'partner_pair_state');
+      return;
+    }
+    await db.runAsync(
+      'INSERT OR REPLACE INTO vault_meta (key, value) VALUES (?, ?)',
+      'partner_pair_state',
+      JSON.stringify(partnerPairState)
     );
   } catch (e) {}
 }

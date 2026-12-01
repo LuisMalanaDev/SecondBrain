@@ -52,6 +52,7 @@ import {
   clearAllDebts,
   saveAcknowledgedAlerts,
   saveCompanionState,
+  savePartnerPairState,
   deleteMediaFile,
   clearAllMediaFiles,
   saveVaultPin,
@@ -91,6 +92,23 @@ import {
   subscribeToSharedGoals
 } from './src/utils/supabaseSavings';
 import {
+  extractPairCode,
+  buildFinanceSnapshot,
+  createPartnerPairing,
+  updatePartnerPairingPermissions,
+  uploadHostFinanceSnapshot,
+  revokePartnerPairing,
+  fetchPairingByCode,
+  registerHelperOnPairing,
+  sendPartnerAction,
+  fetchPendingActionsForHost,
+  fetchRecentActions,
+  markPartnerActionApplied,
+  describePartnerAction,
+  subscribeAsHost,
+  subscribeAsHelper
+} from './src/utils/supabasePartner';
+import {
   configureNotifications,
   syncEventNotifications,
   dismissTrayNotifications
@@ -100,6 +118,7 @@ import SectionDropdown from './src/components/SectionDropdown';
 import HomeSection from './src/components/HomeSection';
 import ExpensesSection from './src/components/ExpensesSection';
 import SavingsSection from './src/components/SavingsSection';
+import PartnerSection from './src/components/PartnerSection';
 import AnalyticsSection from './src/components/AnalyticsSection';
 import CalendarSection from './src/components/CalendarSection';
 import CompanionSection from './src/components/CompanionSection';
@@ -123,6 +142,7 @@ export default function App() {
   const [debts, setDebts] = useState([]);
   const [acknowledgedAlerts, setAcknowledgedAlerts] = useState({});
   const [companionState, setCompanionState] = useState(DEFAULT_COMPANION_STATE);
+  const [partnerPairState, setPartnerPairState] = useState(null);
   const [pinCode, setPinCode] = useState(null);
   const [settings, setSettings] = useState({
     lockOnAppOpen: false,
@@ -156,6 +176,7 @@ export default function App() {
         ...DEFAULT_COMPANION_STATE,
         ...(state.companionState || {})
       });
+      setPartnerPairState(state.partnerPairState || null);
       setPinCode(state.pinCode);
       setSettings(state.settings);
 
@@ -186,6 +207,8 @@ export default function App() {
           setAcknowledgedAlerts={setAcknowledgedAlerts}
           companionState={companionState}
           setCompanionState={setCompanionState}
+          partnerPairState={partnerPairState}
+          setPartnerPairState={setPartnerPairState}
           pinCode={pinCode}
           setPinCode={setPinCode}
           settings={settings}
@@ -216,6 +239,8 @@ function AppShell({
   setAcknowledgedAlerts,
   companionState,
   setCompanionState,
+  partnerPairState,
+  setPartnerPairState,
   pinCode,
   setPinCode,
   settings,
@@ -237,16 +262,33 @@ function AppShell({
   const [expenseModalTrigger, setExpenseModalTrigger] = useState(null);
   const [savingsModalTrigger, setSavingsModalTrigger] = useState(null);
   const [incomingSavingsSync, setIncomingSavingsSync] = useState(null);
+  const [incomingPairCode, setIncomingPairCode] = useState(null);
+  const [remotePairing, setRemotePairing] = useState(null);
+  const [partnerActions, setPartnerActions] = useState([]);
+  const [partnerSyncStatus, setPartnerSyncStatus] = useState('idle');
   const [cloudSyncStatus, setCloudSyncStatus] = useState('idle'); // 'idle' | 'syncing' | 'live' | 'offline'
   const [calendarModalTrigger, setCalendarModalTrigger] = useState(null);
   const savingsGoalsRef = useRef(savingsGoals);
   const savingsEntriesRef = useRef(savingsEntries);
+  const expensesRef = useRef(expenses);
+  const settingsRef = useRef(settings);
+  const partnerPairRef = useRef(partnerPairState);
+  const appliedActionIdsRef = useRef(new Set());
   useEffect(() => {
     savingsGoalsRef.current = savingsGoals;
   }, [savingsGoals]);
   useEffect(() => {
     savingsEntriesRef.current = savingsEntries;
   }, [savingsEntries]);
+  useEffect(() => {
+    expensesRef.current = expenses;
+  }, [expenses]);
+  useEffect(() => {
+    settingsRef.current = settings;
+  }, [settings]);
+  useEffect(() => {
+    partnerPairRef.current = partnerPairState;
+  }, [partnerPairState]);
 
   const [captureVisible, setCaptureVisible] = useState(false);
   const [captureItem, setCaptureItem] = useState(null);
@@ -366,10 +408,17 @@ function AppShell({
     [savingsGoals, savingsEntries]
   );
 
-  // Handle incoming deep links: secondbrain://savings?room=SBV-XXXXXX or ?sync=SBV1_...
+  // Handle incoming deep links:
+  // secondbrain://savings?room=SBV-XXXXXX | ?sync=SBV1_... | secondbrain://partner?pair=PAIR-XXXXXX
   useEffect(() => {
     const handleIncomingUrl = (url) => {
       if (!url) return;
+      const pairCode = extractPairCode(url);
+      if (pairCode) {
+        setActiveSection('PARTNER');
+        setIncomingPairCode(pairCode);
+        return;
+      }
       const roomCode = extractRoomCode(url);
       const legacyToken = extractSavingsTokenString(url);
       if (roomCode || legacyToken) {
@@ -944,6 +993,351 @@ function AppShell({
     [setExpenses, setSavingsEntries, setSavingsGoals, showToast]
   );
 
+  // ==================== PARTNER FINANCE HELPER (OPTIONAL) ====================
+  const uploadHostSnapshotNow = useCallback(async () => {
+    const pair = partnerPairRef.current;
+    if (!pair || pair.role !== 'HOST' || !pair.pairCode) return;
+    const snap = buildFinanceSnapshot({
+      expenses: expensesRef.current || [],
+      savingsGoals: savingsGoalsRef.current || [],
+      savingsEntries: savingsEntriesRef.current || [],
+      settings: settingsRef.current || {}
+    });
+    await uploadHostFinanceSnapshot(pair.pairCode, snap);
+  }, []);
+
+  const applyIncomingHostAction = useCallback(
+    async (action) => {
+      const pair = partnerPairRef.current;
+      if (!pair || pair.role !== 'HOST' || !action?.id) return;
+      if (action.status === 'APPLIED' || appliedActionIdsRef.current.has(action.id)) return;
+      appliedActionIdsRef.current.add(action.id);
+
+      const p = action.payload || {};
+      const ts = action.created_at || new Date().toISOString();
+
+      if (action.action_type === 'ADD_EXPENSE' && pair.allowExpenses !== false) {
+        const expEntry = {
+          id: `pa_exp_${action.id}`,
+          kind: p.kind === 'CASH_IN' ? 'CASH_IN' : 'EXPENSE',
+          amount: Number(p.amount) || 0,
+          title: p.title || (p.kind === 'CASH_IN' ? 'Cash added by partner' : 'Expense'),
+          category: p.category || (p.kind === 'CASH_IN' ? 'Cash' : 'Other'),
+          createdAt: p.createdAt || ts
+        };
+        setExpenses((prev) =>
+          prev.some((e) => e.id === expEntry.id) ? prev : [expEntry, ...prev]
+        );
+        await addExpenseEntry(expEntry);
+      } else if (action.action_type === 'SET_BUDGET' && pair.allowBudget !== false) {
+        const nextSettings = {
+          ...(settingsRef.current || {}),
+          dailyBudgetLimit: Number(p.dailyBudgetLimit) || 0,
+          monthlyBudgetLimit: Number(p.monthlyBudgetLimit) || 0
+        };
+        setSettings(nextSettings);
+        await saveVaultSettings(nextSettings);
+      } else if (action.action_type === 'ALKANSYA_TX' && pair.allowSavings !== false) {
+        const alkEntry = {
+          id: `pa_alk_${action.id}`,
+          goalId: ALKANSYA_GOAL_ID,
+          kind: p.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+          amount: Number(p.amount) || 0,
+          byRole: 'OWNER',
+          byName: action.by_name || 'Partner',
+          note: p.note || `Added by ${action.by_name || 'Partner'}`,
+          createdAt: ts
+        };
+        setSavingsEntries((prev) =>
+          prev.some((e) => e.id === alkEntry.id) ? prev : [alkEntry, ...prev]
+        );
+        await addSavingsEntry(alkEntry);
+      } else if (action.action_type === 'ADD_GOAL' && pair.allowSavings !== false) {
+        const newGoal = {
+          id: `pa_goal_${action.id}`,
+          roomCode: null,
+          title: p.title || 'Savings Goal',
+          targetAmount: Number(p.targetAmount) || 0,
+          targetDate: null,
+          category: p.category || 'Wishlist',
+          mode: 'SOLO',
+          myRole: 'OWNER',
+          ownerName: pair.hostName || 'Me',
+          partnerName: action.by_name || 'Partner',
+          note: `Created by ${action.by_name || 'Partner'}`,
+          createdAt: ts,
+          updatedAt: ts
+        };
+        setSavingsGoals((prev) =>
+          prev.some((g) => g.id === newGoal.id) ? prev : [newGoal, ...prev]
+        );
+        await upsertSavingsGoal(newGoal);
+      } else if (action.action_type === 'GOAL_TX' && pair.allowSavings !== false && p.goalId) {
+        const goalEntry = {
+          id: `pa_se_${action.id}`,
+          goalId: p.goalId,
+          kind: p.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
+          amount: Number(p.amount) || 0,
+          byRole: 'OWNER',
+          byName: action.by_name || 'Partner',
+          note: p.note || `Added by ${action.by_name || 'Partner'}`,
+          createdAt: ts
+        };
+        setSavingsEntries((prev) =>
+          prev.some((e) => e.id === goalEntry.id) ? prev : [goalEntry, ...prev]
+        );
+        await addSavingsEntry(goalEntry);
+        const matchedGoal = (savingsGoalsRef.current || []).find((g) => g.id === p.goalId);
+        if (matchedGoal?.mode === 'TOGETHER') {
+          await pushSharedEntryToCloud(goalEntry);
+        }
+      }
+
+      await markPartnerActionApplied(action.id);
+      setPartnerActions((prev) => {
+        const appliedObj = { ...action, status: 'APPLIED', applied_at: new Date().toISOString() };
+        const exists = prev.some((a) => a.id === action.id);
+        return exists ? prev.map((a) => (a.id === action.id ? appliedObj : a)) : [appliedObj, ...prev];
+      });
+      hapticNotify('success');
+      showToast(describePartnerAction(action));
+    },
+    [setExpenses, setSettings, setSavingsEntries, setSavingsGoals, showToast]
+  );
+
+  const refreshPartnerSync = useCallback(async () => {
+    const pair = partnerPairRef.current;
+    if (!pair?.pairCode) return;
+
+    const pRes = await fetchPairingByCode(pair.pairCode);
+    if (!pRes.ok) {
+      if (pair.role === 'HELPER' && pRes.error?.includes('No active Partner Pair')) {
+        setPartnerPairState(null);
+        setRemotePairing(null);
+        setPartnerActions([]);
+        await savePartnerPairState(null);
+        showToast('Partner revoked pairing access');
+      } else {
+        setPartnerSyncStatus('offline');
+      }
+      return;
+    }
+
+    setRemotePairing(pRes.pairing);
+    if (pair.role === 'HOST') {
+      const pendingRes = await fetchPendingActionsForHost(pair.pairCode);
+      if (pendingRes.ok && pendingRes.actions.length > 0) {
+        for (const act of pendingRes.actions) {
+          await applyIncomingHostAction(act);
+        }
+      }
+      await uploadHostSnapshotNow();
+    }
+
+    const actRes = await fetchRecentActions(pair.pairCode, 40);
+    if (actRes.ok) setPartnerActions(actRes.actions);
+    setPartnerSyncStatus('live');
+  }, [applyIncomingHostAction, uploadHostSnapshotNow, setPartnerPairState, showToast]);
+
+  // Auto-upload Host finance snapshot whenever finance data changes
+  useEffect(() => {
+    if (!isLoaded || !partnerPairState || partnerPairState.role !== 'HOST') return;
+    const t = setTimeout(() => {
+      uploadHostSnapshotNow();
+    }, 550);
+    return () => clearTimeout(t);
+  }, [
+    isLoaded,
+    partnerPairState,
+    expenses,
+    savingsGoals,
+    savingsEntries,
+    settings.dailyBudgetLimit,
+    settings.monthlyBudgetLimit,
+    uploadHostSnapshotNow
+  ]);
+
+  // Realtime + Foreground sync for Partner Pair (Host or Helper)
+  useEffect(() => {
+    if (!isLoaded || !partnerPairState?.pairCode) {
+      setPartnerSyncStatus('idle');
+      setRemotePairing(null);
+      setPartnerActions([]);
+      return;
+    }
+
+    refreshPartnerSync();
+
+    const appSub = AppState.addEventListener('change', (st) => {
+      if (st === 'active') refreshPartnerSync();
+    });
+
+    const unsub =
+      partnerPairState.role === 'HOST'
+        ? subscribeAsHost(partnerPairState.pairCode, {
+            onNewAction: (act) => applyIncomingHostAction(act),
+            onPairingUpdate: (row) => setRemotePairing(row),
+            onStatusChange: (status) => {
+              if (status === 'SUBSCRIBED') setPartnerSyncStatus('live');
+              else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                setPartnerSyncStatus('offline');
+              }
+            }
+          })
+        : subscribeAsHelper(partnerPairState.pairCode, {
+            onPairingUpdate: (row) => setRemotePairing(row),
+            onPairingRevoked: async () => {
+              setPartnerPairState(null);
+              setRemotePairing(null);
+              setPartnerActions([]);
+              await savePartnerPairState(null);
+              showToast('Partner revoked pairing access');
+            },
+            onActionUpdate: (act) => {
+              setPartnerActions((prev) => {
+                const exists = prev.some((a) => a.id === act.id);
+                return exists ? prev.map((a) => (a.id === act.id ? act : a)) : [act, ...prev];
+              });
+            },
+            onStatusChange: (status) => {
+              if (status === 'SUBSCRIBED') setPartnerSyncStatus('live');
+              else if (status === 'CHANNEL_ERROR' || status === 'TIMED_OUT') {
+                setPartnerSyncStatus('offline');
+              }
+            }
+          });
+
+    return () => {
+      appSub.remove();
+      unsub();
+    };
+  }, [
+    isLoaded,
+    partnerPairState?.pairCode,
+    partnerPairState?.role,
+    refreshPartnerSync,
+    applyIncomingHostAction,
+    setPartnerPairState,
+    showToast
+  ]);
+
+  const handleCreateHostPairing = useCallback(
+    async ({ hostName, allowExpenses, allowBudget, allowSavings }) => {
+      const snapshot = buildFinanceSnapshot({
+        expenses: expensesRef.current || [],
+        savingsGoals: savingsGoalsRef.current || [],
+        savingsEntries: savingsEntriesRef.current || [],
+        settings: settingsRef.current || {}
+      });
+      const res = await createPartnerPairing({
+        hostName,
+        allowExpenses,
+        allowBudget,
+        allowSavings,
+        snapshot
+      });
+      if (!res.ok) return res;
+
+      const nextPair = {
+        role: 'HOST',
+        pairCode: res.pairing.pair_code,
+        hostName: res.pairing.host_name,
+        helperName: '',
+        allowExpenses,
+        allowBudget,
+        allowSavings
+      };
+      setPartnerPairState(nextPair);
+      setRemotePairing(res.pairing);
+      await savePartnerPairState(nextPair);
+      showToast(`Pair Code ready: ${nextPair.pairCode}`);
+      return { ok: true };
+    },
+    [setPartnerPairState, showToast]
+  );
+
+  const handleUpdateHostPermissions = useCallback(
+    async ({ allowExpenses, allowBudget, allowSavings }) => {
+      const pair = partnerPairRef.current;
+      if (!pair || pair.role !== 'HOST') return;
+      const nextPair = { ...pair, allowExpenses, allowBudget, allowSavings };
+      setPartnerPairState(nextPair);
+      await savePartnerPairState(nextPair);
+      const res = await updatePartnerPairingPermissions(pair.pairCode, {
+        allowExpenses,
+        allowBudget,
+        allowSavings
+      });
+      if (res.ok && res.pairing) setRemotePairing(res.pairing);
+      showToast('Partner permissions updated');
+    },
+    [setPartnerPairState, showToast]
+  );
+
+  const handleRevokeHostPairing = useCallback(async () => {
+    const pair = partnerPairRef.current;
+    if (pair?.pairCode) {
+      await revokePartnerPairing(pair.pairCode);
+    }
+    setPartnerPairState(null);
+    setRemotePairing(null);
+    setPartnerActions([]);
+    await savePartnerPairState(null);
+    showToast('Partner access revoked');
+  }, [setPartnerPairState, showToast]);
+
+  const handleJoinAsHelper = useCallback(
+    async ({ pairCode, helperName }) => {
+      const res = await fetchPairingByCode(pairCode);
+      if (!res.ok) return res;
+
+      const reg = await registerHelperOnPairing(res.pairing.pair_code, helperName);
+      const finalRow = reg.ok && reg.pairing ? reg.pairing : res.pairing;
+
+      const nextPair = {
+        role: 'HELPER',
+        pairCode: finalRow.pair_code,
+        hostName: finalRow.host_name,
+        helperName: helperName || 'Partner'
+      };
+      setPartnerPairState(nextPair);
+      setRemotePairing(finalRow);
+      await savePartnerPairState(nextPair);
+      showToast(`Paired with ${finalRow.host_name}!`);
+      return { ok: true };
+    },
+    [setPartnerPairState, showToast]
+  );
+
+  const handleDisconnectHelper = useCallback(async () => {
+    setPartnerPairState(null);
+    setRemotePairing(null);
+    setPartnerActions([]);
+    await savePartnerPairState(null);
+    showToast('Disconnected from partner');
+  }, [setPartnerPairState, showToast]);
+
+  const handleSendRemotePartnerAction = useCallback(
+    async (actionType, payload) => {
+      const pair = partnerPairRef.current;
+      if (!pair || pair.role !== 'HELPER' || !pair.pairCode) {
+        return { ok: false, error: 'Not paired as helper.' };
+      }
+      const res = await sendPartnerAction({
+        pairCode: pair.pairCode,
+        actionType,
+        payload,
+        byName: pair.helperName || 'Partner'
+      });
+      if (res.ok && res.action) {
+        setPartnerActions((prev) => [res.action, ...prev]);
+        showToast(`Sent to ${remotePairing?.host_name || pair.hostName || 'partner'}!`);
+      }
+      return res;
+    },
+    [remotePairing, showToast]
+  );
+
   const handleMergeSharedSavingsGoal = useCallback(
     async (mergeInfo) => {
       if (!mergeInfo?.mergedGoal) return;
@@ -1425,6 +1819,7 @@ function AppShell({
     activeSection !== 'HOME' &&
     activeSection !== 'EXPENSES' &&
     activeSection !== 'SAVINGS' &&
+    activeSection !== 'PARTNER' &&
     activeSection !== 'ANALYTICS' &&
     activeSection !== 'CALENDAR' &&
     activeSection !== 'COMPANION';
@@ -1499,6 +1894,13 @@ function AppShell({
             stats={stats}
             expenseBalance={expenseStats.balance}
             savingsTotal={savingsStats.totalSaved}
+            partnerPairedLabel={
+              partnerPairState
+                ? partnerPairState.role === 'HOST'
+                  ? 'Host'
+                  : 'Paired'
+                : 'Optional'
+            }
             eventCount={events.length}
             companionLevel={companionProgress.level}
             compact={true}
@@ -1606,6 +2008,26 @@ function AppShell({
           onExternalTriggerHandled={() => setSavingsModalTrigger(null)}
           incomingSyncToken={incomingSavingsSync}
           onIncomingSyncHandled={() => setIncomingSavingsSync(null)}
+          onShowToast={showToast}
+        />
+      )}
+
+      {/* PARTNER FINANCE HELPER SECTION (OPTIONAL) */}
+      {activeSection === 'PARTNER' && (
+        <PartnerSection
+          pairState={partnerPairState}
+          remotePairing={remotePairing}
+          recentActions={partnerActions}
+          syncStatus={partnerSyncStatus}
+          incomingPairCode={incomingPairCode}
+          onIncomingPairHandled={() => setIncomingPairCode(null)}
+          onCreateHostPairing={handleCreateHostPairing}
+          onUpdateHostPermissions={handleUpdateHostPermissions}
+          onRevokeHostPairing={handleRevokeHostPairing}
+          onJoinAsHelper={handleJoinAsHelper}
+          onDisconnectHelper={handleDisconnectHelper}
+          onSendRemoteAction={handleSendRemotePartnerAction}
+          onRefreshPartner={refreshPartnerSync}
           onShowToast={showToast}
         />
       )}
