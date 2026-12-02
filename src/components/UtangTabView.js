@@ -25,6 +25,8 @@ import {
   makeId,
   nowIso,
   toLocalDateKey,
+  dateKeyToIso,
+  formatDate,
   formatShortDate,
   formatPeso,
   hapticTap,
@@ -73,6 +75,15 @@ export default function UtangTabView({
   const [payNote, setPayNote] = useState('');
   const [syncToCash, setSyncToCash] = useState(true);
   const [payError, setPayError] = useState('');
+
+  // Payment History & Edit Payment Modal
+  const [historyDebtId, setHistoryDebtId] = useState(null);
+  const [editingPayment, setEditingPayment] = useState(null);
+  const [editPayAmountText, setEditPayAmountText] = useState('');
+  const [editPayNote, setEditPayNote] = useState('');
+  const [editPayDateKey, setEditPayDateKey] = useState(toLocalDateKey(new Date()));
+  const [editPayDatePickerOpen, setEditPayDatePickerOpen] = useState(false);
+  const [editPayError, setEditPayError] = useState('');
 
   const summary = useMemo(() => {
     let owedToMe = 0;
@@ -135,6 +146,11 @@ export default function UtangTabView({
   const activePayDebt = useMemo(
     () => (payDebtId ? debts.find((d) => d.id === payDebtId) || null : null),
     [payDebtId, debts]
+  );
+
+  const activeHistoryDebt = useMemo(
+    () => (historyDebtId ? debts.find((d) => d.id === historyDebtId) || null : null),
+    [historyDebtId, debts]
   );
 
   function cleanMoney(raw) {
@@ -293,6 +309,134 @@ export default function UtangTabView({
           text: 'Delete',
           style: 'destructive',
           onPress: () => onDeleteDebt?.(debt.id)
+        }
+      ]
+    );
+  }
+
+  function openHistoryModal(debt) {
+    hapticTap('light');
+    setHistoryDebtId(debt.id);
+    setEditingPayment(null);
+    setEditPayError('');
+  }
+
+  function closeHistoryModal() {
+    setHistoryDebtId(null);
+    setEditingPayment(null);
+    setEditPayError('');
+    setEditPayDatePickerOpen(false);
+  }
+
+  function startEditPayment(payment, idx) {
+    hapticTap('light');
+    setEditingPayment({ ...payment, _idx: idx });
+    setEditPayAmountText(String(payment.amount ?? ''));
+    setEditPayNote(payment.note || '');
+    setEditPayDateKey(
+      payment.createdAt ? toLocalDateKey(payment.createdAt) : toLocalDateKey(new Date())
+    );
+    setEditPayError('');
+  }
+
+  async function handleSaveEditedPayment() {
+    if (!activeHistoryDebt || !editingPayment) return;
+    const num = parseFloat(editPayAmountText);
+    if (!editPayAmountText || Number.isNaN(num) || num <= 0) {
+      hapticNotify('error');
+      setEditPayError('Enter a payment amount greater than ₱0.');
+      return;
+    }
+
+    const totalAmt = Number(activeHistoryDebt.totalAmount) || 0;
+    const list = Array.isArray(activeHistoryDebt.payments) ? activeHistoryDebt.payments : [];
+    const targetIdx = list.findIndex((p, i) =>
+      editingPayment.id ? p.id === editingPayment.id : i === editingPayment._idx
+    );
+    if (targetIdx < 0) return;
+
+    const otherSum = list.reduce(
+      (sum, p, i) => (i === targetIdx ? sum : sum + (Number(p.amount) || 0)),
+      0
+    );
+    const maxAllowed = Math.max(0, Math.round((totalAmt - otherSum) * 100) / 100);
+    if (num > maxAllowed + 0.01) {
+      hapticNotify('error');
+      setEditPayError(`Total payments cannot exceed ${formatPeso(totalAmt)} (max ${formatPeso(maxAllowed)}).`);
+      return;
+    }
+
+    const rounded = Math.round(num * 100) / 100;
+    const origKey = editingPayment.createdAt ? toLocalDateKey(editingPayment.createdAt) : null;
+    const nextCreatedAt =
+      origKey && origKey === editPayDateKey
+        ? editingPayment.createdAt
+        : dateKeyToIso(editPayDateKey);
+
+    const nextPayments = list.map((p, i) =>
+      i === targetIdx
+        ? {
+            ...p,
+            id: p.id || makeId('pay'),
+            amount: rounded,
+            note: editPayNote.trim(),
+            createdAt: nextCreatedAt
+          }
+        : p
+    );
+
+    const nextPaid = Math.min(
+      totalAmt,
+      Math.round(nextPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100) / 100
+    );
+    const updatedDebt = {
+      ...activeHistoryDebt,
+      paidAmount: nextPaid,
+      isSettled: nextPaid >= totalAmt - 0.005,
+      payments: nextPayments,
+      updatedAt: nowIso()
+    };
+
+    hapticNotify('success');
+    await onSaveDebt?.(updatedDebt);
+    setEditingPayment(null);
+    setEditPayError('');
+  }
+
+  function confirmDeletePayment(payment, idx) {
+    if (!activeHistoryDebt) return;
+    hapticTap('medium');
+    Alert.alert(
+      'Delete Payment',
+      `Remove this ${formatPeso(payment.amount)} payment from ${activeHistoryDebt.personName}?`,
+      [
+        { text: 'Cancel', style: 'cancel' },
+        {
+          text: 'Delete',
+          style: 'destructive',
+          onPress: async () => {
+            const list = Array.isArray(activeHistoryDebt.payments)
+              ? activeHistoryDebt.payments
+              : [];
+            const nextPayments = list.filter((p, i) =>
+              payment.id ? p.id !== payment.id : i !== idx
+            );
+            const totalAmt = Number(activeHistoryDebt.totalAmount) || 0;
+            const nextPaid = Math.min(
+              totalAmt,
+              Math.round(
+                nextPayments.reduce((s, p) => s + (Number(p.amount) || 0), 0) * 100
+              ) / 100
+            );
+            const updatedDebt = {
+              ...activeHistoryDebt,
+              paidAmount: nextPaid,
+              isSettled: nextPaid >= totalAmt - 0.005,
+              payments: nextPayments,
+              updatedAt: nowIso()
+            };
+            await onSaveDebt?.(updatedDebt);
+          }
         }
       ]
     );
@@ -477,14 +621,20 @@ export default function UtangTabView({
                   />
                 </View>
 
-                <Text style={styles.paidSummary}>
-                  Paid {formatPeso(paid)} of {formatPeso(total)}
-                  {(debt.payments || []).length > 0
-                    ? ` • ${debt.payments.length} ${
-                        debt.payments.length === 1 ? 'payment' : 'payments'
-                      }`
-                    : ''}
-                </Text>
+                <TouchableOpacity
+                  activeOpacity={(debt.payments || []).length > 0 ? 0.7 : 1}
+                  disabled={(debt.payments || []).length === 0}
+                  onPress={() => openHistoryModal(debt)}
+                >
+                  <Text style={styles.paidSummary}>
+                    Paid {formatPeso(paid)} of {formatPeso(total)}
+                    {(debt.payments || []).length > 0
+                      ? ` • ${debt.payments.length} ${
+                          debt.payments.length === 1 ? 'payment' : 'payments'
+                        } ›`
+                      : ''}
+                  </Text>
+                </TouchableOpacity>
 
                 {/* Card Actions */}
                 <View style={styles.cardActions}>
@@ -509,6 +659,18 @@ export default function UtangTabView({
                         </Text>
                       </TouchableOpacity>
                     </>
+                  )}
+                  {(debt.payments || []).length > 0 && (
+                    <TouchableOpacity
+                      style={styles.cardOutlineBtn}
+                      onPress={() => openHistoryModal(debt)}
+                      activeOpacity={0.75}
+                    >
+                      <Feather name="clock" size={11.5} color={colors.textSecondary} />
+                      <Text style={styles.cardOutlineBtnText}>
+                        History ({debt.payments.length})
+                      </Text>
+                    </TouchableOpacity>
                   )}
                   <TouchableOpacity
                     style={styles.cardOutlineBtn}
@@ -789,6 +951,211 @@ export default function UtangTabView({
             )}
           </View>
         </KeyboardAvoidingView>
+      </Modal>
+
+      {/* ==================== PAYMENT HISTORY & EDIT MODAL ==================== */}
+      <Modal
+        visible={Boolean(activeHistoryDebt)}
+        transparent
+        animationType="slide"
+        onRequestClose={() => {
+          if (editingPayment) {
+            setEditingPayment(null);
+            setEditPayError('');
+          } else {
+            closeHistoryModal();
+          }
+        }}
+      >
+        <KeyboardAvoidingView
+          style={styles.backdrop}
+          behavior={Platform.OS === 'ios' ? 'padding' : undefined}
+        >
+          <View style={[styles.sheet, { paddingBottom: Math.max(18, insets.bottom + 8) }]}>
+            {activeHistoryDebt && (
+              <>
+                <View style={styles.sheetHeader}>
+                  <View style={{ flex: 1, paddingRight: 10 }}>
+                    <Text style={styles.sheetTitle}>
+                      {editingPayment ? 'Edit Payment' : 'Payment History'}
+                    </Text>
+                    <Text style={styles.sheetSub}>
+                      {activeHistoryDebt.personName} • Paid{' '}
+                      {formatPeso(activeHistoryDebt.paidAmount || 0)} of{' '}
+                      {formatPeso(activeHistoryDebt.totalAmount || 0)}
+                    </Text>
+                  </View>
+                  <TouchableOpacity
+                    onPress={() => {
+                      if (editingPayment) {
+                        setEditingPayment(null);
+                        setEditPayError('');
+                      } else {
+                        closeHistoryModal();
+                      }
+                    }}
+                    style={styles.closeBtn}
+                    hitSlop={10}
+                  >
+                    <Feather
+                      name={editingPayment ? 'arrow-left' : 'x'}
+                      size={16}
+                      color={colors.textSecondary}
+                    />
+                  </TouchableOpacity>
+                </View>
+
+                {editingPayment ? (
+                  <ScrollView
+                    keyboardShouldPersistTaps="handled"
+                    showsVerticalScrollIndicator={false}
+                  >
+                    <Text style={styles.label}>PAYMENT AMOUNT (PESOS)</Text>
+                    <View style={styles.amountWrap}>
+                      <Text style={styles.peso}>₱</Text>
+                      <TextInput
+                        style={styles.amountInput}
+                        placeholder="0"
+                        placeholderTextColor={colors.textMuted}
+                        keyboardType="decimal-pad"
+                        value={editPayAmountText}
+                        onChangeText={(raw) => {
+                          setEditPayAmountText(cleanMoney(raw));
+                          setEditPayError('');
+                        }}
+                        autoFocus
+                      />
+                    </View>
+
+                    <Text style={styles.label}>NOTE (OPTIONAL)</Text>
+                    <TextInput
+                      style={styles.input}
+                      placeholder="e.g. Sent via GCash, Cash partial"
+                      placeholderTextColor={colors.textMuted}
+                      value={editPayNote}
+                      onChangeText={setEditPayNote}
+                    />
+
+                    <Text style={styles.label}>DATE</Text>
+                    <TouchableOpacity
+                      style={[styles.dateBtn, { marginBottom: 14 }]}
+                      onPress={() => {
+                        hapticTap('light');
+                        setEditPayDatePickerOpen(true);
+                      }}
+                    >
+                      <Feather name="calendar" size={14} color={colors.textSecondary} />
+                      <Text style={styles.dateBtnText}>
+                        {formatShortDate(editPayDateKey)}
+                      </Text>
+                    </TouchableOpacity>
+
+                    {editPayError ? (
+                      <Text style={styles.errorText}>{editPayError}</Text>
+                    ) : null}
+
+                    <View style={styles.editPayBtnRow}>
+                      <TouchableOpacity
+                        style={styles.cancelEditBtn}
+                        onPress={() => {
+                          hapticTap('light');
+                          setEditingPayment(null);
+                          setEditPayError('');
+                        }}
+                      >
+                        <Text style={styles.cancelEditBtnText}>Cancel</Text>
+                      </TouchableOpacity>
+                      <TouchableOpacity
+                        style={[styles.saveBtn, { flex: 1 }]}
+                        onPress={handleSaveEditedPayment}
+                        activeOpacity={0.85}
+                      >
+                        <Text style={styles.saveBtnText}>Save Changes</Text>
+                      </TouchableOpacity>
+                    </View>
+                    <View style={{ height: 18 }} />
+                  </ScrollView>
+                ) : (
+                  <ScrollView showsVerticalScrollIndicator={false}>
+                    {(activeHistoryDebt.payments || []).length === 0 ? (
+                      <View style={styles.emptyHistoryBox}>
+                        <Feather name="clock" size={20} color={colors.textMuted} />
+                        <Text style={styles.emptyHistoryText}>
+                          No payments recorded yet.
+                        </Text>
+                      </View>
+                    ) : (
+                      <View style={styles.historyListCard}>
+                        {(activeHistoryDebt.payments || []).map((p, idx) => (
+                          <View
+                            key={p.id || `pay_${idx}`}
+                            style={[
+                              styles.historyRow,
+                              idx > 0 && styles.historyRowBorder
+                            ]}
+                          >
+                            <View style={styles.historyIconBox}>
+                              <Feather
+                                name="check"
+                                size={13}
+                                color={colors.success}
+                              />
+                            </View>
+                            <View style={{ flex: 1, marginRight: 8 }}>
+                              <Text style={styles.historyNote} numberOfLines={1}>
+                                {p.note || 'Payment recorded'}
+                              </Text>
+                              <Text style={styles.historyDate}>
+                                {p.createdAt ? formatDate(p.createdAt) : 'Logged'}
+                              </Text>
+                            </View>
+                            <Text style={styles.historyAmt}>
+                              +{formatPeso(p.amount)}
+                            </Text>
+                            <TouchableOpacity
+                              onPress={() => startEditPayment(p, idx)}
+                              style={styles.historyActionBtn}
+                              hitSlop={8}
+                            >
+                              <Feather
+                                name="edit-2"
+                                size={13}
+                                color={colors.textSecondary}
+                              />
+                            </TouchableOpacity>
+                            <TouchableOpacity
+                              onPress={() => confirmDeletePayment(p, idx)}
+                              style={styles.historyActionBtn}
+                              hitSlop={8}
+                            >
+                              <Feather
+                                name="trash-2"
+                                size={13}
+                                color={colors.danger}
+                              />
+                            </TouchableOpacity>
+                          </View>
+                        ))}
+                      </View>
+                    )}
+                    <View style={{ height: 16 }} />
+                  </ScrollView>
+                )}
+              </>
+            )}
+          </View>
+        </KeyboardAvoidingView>
+
+        <DatePickerModal
+          visible={editPayDatePickerOpen}
+          selectedDateKey={editPayDateKey}
+          title="Select Payment Date"
+          onSelect={(key) => {
+            setEditPayDateKey(key);
+            setEditPayDatePickerOpen(false);
+          }}
+          onClose={() => setEditPayDatePickerOpen(false)}
+        />
       </Modal>
     </ScrollView>
   );
@@ -1244,5 +1611,78 @@ const makeStyles = (colors) =>
       fontSize: 14,
       fontWeight: '800',
       color: colors.solidBtnText
+    },
+    editPayBtnRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10
+    },
+    cancelEditBtn: {
+      paddingHorizontal: 16,
+      paddingVertical: 13,
+      borderRadius: 12,
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border
+    },
+    cancelEditBtnText: {
+      fontSize: 13.5,
+      fontWeight: '700',
+      color: colors.textSecondary
+    },
+    emptyHistoryBox: {
+      alignItems: 'center',
+      paddingVertical: 24,
+      gap: 8
+    },
+    emptyHistoryText: {
+      fontSize: 13,
+      color: colors.textMuted
+    },
+    historyListCard: {
+      backgroundColor: colors.surfaceElevated,
+      borderWidth: 1,
+      borderColor: colors.border,
+      borderRadius: 14,
+      overflow: 'hidden'
+    },
+    historyRow: {
+      flexDirection: 'row',
+      alignItems: 'center',
+      paddingHorizontal: 12,
+      paddingVertical: 11,
+      gap: 8
+    },
+    historyRowBorder: {
+      borderTopWidth: 1,
+      borderTopColor: colors.border
+    },
+    historyIconBox: {
+      width: 28,
+      height: 28,
+      borderRadius: 8,
+      backgroundColor: colors.successTint,
+      alignItems: 'center',
+      justifyContent: 'center'
+    },
+    historyNote: {
+      fontSize: 13,
+      fontWeight: '600',
+      color: colors.textPrimary
+    },
+    historyDate: {
+      fontSize: 11,
+      color: colors.textMuted,
+      marginTop: 2
+    },
+    historyAmt: {
+      fontSize: 13.5,
+      fontWeight: '800',
+      color: colors.success,
+      fontVariant: ['tabular-nums'],
+      marginRight: 2
+    },
+    historyActionBtn: {
+      padding: 6
     }
   });

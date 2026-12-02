@@ -87,6 +87,7 @@ export default function ExpensesSection({
   const listRef = useRef(null);
 
   const [modalVisible, setModalVisible] = useState(false);
+  const [editingEntry, setEditingEntry] = useState(null);
   const [kind, setKind] = useState('EXPENSE');
   const [amountText, setAmountText] = useState('');
   const [titleText, setTitleText] = useState('');
@@ -198,11 +199,28 @@ export default function ExpensesSection({
 
   const openModal = (targetKind = 'EXPENSE') => {
     hapticTap('light');
+    setEditingEntry(null);
     setKind(targetKind);
     setAmountText('');
     setTitleText('');
     setCategory('Transpo');
     setEntryDateKey(dateFilter === 'CUSTOM' ? customFilterDate : toLocalDateKey(new Date()));
+    setError('');
+    setModalVisible(true);
+  };
+
+  const openEditModal = (entry) => {
+    hapticTap('light');
+    setEditingEntry(entry);
+    setKind(entry.kind === 'CASH_IN' ? 'CASH_IN' : 'EXPENSE');
+    setAmountText(String(entry.amount || ''));
+    setTitleText(entry.title || '');
+    setCategory(
+      entry.category && EXPENSE_CATEGORIES.includes(entry.category)
+        ? entry.category
+        : 'Other'
+    );
+    setEntryDateKey(toLocalDateKey(entry.createdAt));
     setError('');
     setModalVisible(true);
   };
@@ -235,16 +253,22 @@ export default function ExpensesSection({
       titleText.trim() ||
       (kind === 'CASH_IN' ? 'Cash on hand' : category || 'Expense');
 
+    const preservedIso =
+      editingEntry && toLocalDateKey(editingEntry.createdAt) === entryDateKey
+        ? editingEntry.createdAt
+        : dateKeyToIso(entryDateKey);
+
     hapticNotify('success');
     onAddEntry({
-      id: makeId('exp'),
+      id: editingEntry?.id || makeId('exp'),
       kind,
       amount: Math.round(num * 100) / 100,
       title: label,
       category: kind === 'CASH_IN' ? 'Cash' : category,
-      createdAt: dateKeyToIso(entryDateKey)
+      createdAt: preservedIso
     });
 
+    setEditingEntry(null);
     setModalVisible(false);
   }
 
@@ -277,10 +301,13 @@ export default function ExpensesSection({
   }
 
   const parsedInput = parseFloat(amountText) || 0;
-  const previewBalance =
-    kind === 'CASH_IN'
-      ? overallStats.balance + parsedInput
-      : overallStats.balance - parsedInput;
+  const oldSignedImpact = editingEntry
+    ? editingEntry.kind === 'CASH_IN'
+      ? Number(editingEntry.amount) || 0
+      : -(Number(editingEntry.amount) || 0)
+    : 0;
+  const newSignedImpact = kind === 'CASH_IN' ? parsedInput : -parsedInput;
+  const previewBalance = overallStats.balance - oldSignedImpact + newSignedImpact;
 
   const remainingRatio =
     overallStats.totalCashIn > 0
@@ -294,13 +321,30 @@ export default function ExpensesSection({
   const yestKey = addDaysToDateKey(todayKey, -1);
   const hasActiveFilter = dateFilter !== 'ALL' || kindFilter !== 'ALL';
 
+  const editingOldDailyExpense =
+    editingEntry &&
+    editingEntry.kind !== 'CASH_IN' &&
+    toLocalDateKey(editingEntry.createdAt) === todayKey
+      ? Number(editingEntry.amount) || 0
+      : 0;
+
+  const editingOldMonthlyExpense =
+    editingEntry &&
+    editingEntry.kind !== 'CASH_IN' &&
+    toLocalDateKey(editingEntry.createdAt).startsWith(todayKey.slice(0, 7))
+      ? Number(editingEntry.amount) || 0
+      : 0;
+
+  const effectiveTodaySpend = Math.max(0, todaySpend - editingOldDailyExpense);
+  const effectiveMonthSpend = Math.max(0, monthSpend - editingOldMonthlyExpense);
+
   const projectedDailyOver =
     kind === 'EXPENSE' &&
     dailyBudgetLimit > 0 &&
     entryDateKey === todayKey &&
     parsedInput > 0 &&
-    todaySpend + parsedInput > dailyBudgetLimit
-      ? Math.round((todaySpend + parsedInput - dailyBudgetLimit) * 100) / 100
+    effectiveTodaySpend + parsedInput > dailyBudgetLimit
+      ? Math.round((effectiveTodaySpend + parsedInput - dailyBudgetLimit) * 100) / 100
       : 0;
 
   const projectedMonthlyOver =
@@ -308,8 +352,8 @@ export default function ExpensesSection({
     monthlyBudgetLimit > 0 &&
     entryDateKey.startsWith(todayKey.slice(0, 7)) &&
     parsedInput > 0 &&
-    monthSpend + parsedInput > monthlyBudgetLimit
-      ? Math.round((monthSpend + parsedInput - monthlyBudgetLimit) * 100) / 100
+    effectiveMonthSpend + parsedInput > monthlyBudgetLimit
+      ? Math.round((effectiveMonthSpend + parsedInput - monthlyBudgetLimit) * 100) / 100
       : 0;
 
   return (
@@ -730,6 +774,14 @@ export default function ExpensesSection({
                 </Text>
 
                 <TouchableOpacity
+                  onPress={() => openEditModal(item)}
+                  style={styles.txDeleteBtn}
+                  hitSlop={8}
+                >
+                  <Feather name="edit-2" size={13} color={colors.textSecondary} />
+                </TouchableOpacity>
+
+                <TouchableOpacity
                   onPress={() => confirmDelete(item)}
                   style={styles.txDeleteBtn}
                   hitSlop={8}
@@ -843,7 +895,13 @@ export default function ExpensesSection({
           <View style={[styles.modalSheet, { paddingBottom: Math.max(18, insets.bottom + 8) }]}>
             <View style={styles.modalHeader}>
               <Text style={styles.modalTitle}>
-                {kind === 'CASH_IN' ? 'Add Cash' : 'Log Expense'}
+                {editingEntry
+                  ? kind === 'CASH_IN'
+                    ? 'Edit Cash Entry'
+                    : 'Edit Expense'
+                  : kind === 'CASH_IN'
+                  ? 'Add Cash'
+                  : 'Log Expense'}
               </Text>
               <TouchableOpacity
                 onPress={() => setModalVisible(false)}
@@ -1065,7 +1123,9 @@ export default function ExpensesSection({
 
               <TouchableOpacity style={styles.saveBtn} onPress={handleSave} activeOpacity={0.85}>
                 <Text style={styles.saveBtnText}>
-                  {kind === 'CASH_IN'
+                  {editingEntry
+                    ? 'Save Changes'
+                    : kind === 'CASH_IN'
                     ? parsedInput > 0
                       ? `Add ${formatPeso(parsedInput)} Cash`
                       : 'Add Cash'

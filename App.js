@@ -524,10 +524,22 @@ function AppShell({
 
   const handleAddExpense = useCallback(
     async (entry) => {
-      setExpenses((prev) => [entry, ...prev]);
+      let isEdit = false;
+      setExpenses((prev) => {
+        const idx = prev.findIndex((e) => e.id === entry.id);
+        if (idx >= 0) {
+          isEdit = true;
+          const next = [...prev];
+          next[idx] = entry;
+          return next;
+        }
+        return [entry, ...prev];
+      });
       await addExpenseEntry(entry);
       showToast(
-        entry.kind === 'CASH_IN'
+        isEdit
+          ? `Updated "${entry.title}" (₱${entry.amount})`
+          : entry.kind === 'CASH_IN'
           ? `Added ₱${entry.amount} cash`
           : `Deducted ₱${entry.amount} (${entry.title})`
       );
@@ -817,7 +829,17 @@ function AppShell({
 
   const handleAddSavingsEntry = useCallback(
     async (entry, goal) => {
-      setSavingsEntries((prev) => [entry, ...prev]);
+      let isEdit = false;
+      setSavingsEntries((prev) => {
+        const idx = prev.findIndex((e) => e.id === entry.id);
+        if (idx >= 0) {
+          isEdit = true;
+          const next = [...prev];
+          next[idx] = entry;
+          return next;
+        }
+        return [entry, ...prev];
+      });
       await addSavingsEntry(entry);
       if (goal) {
         const updatedGoal = { ...goal, updatedAt: new Date().toISOString() };
@@ -833,7 +855,9 @@ function AppShell({
         }
       }
       showToast(
-        entry.kind === 'WITHDRAW'
+        isEdit
+          ? `Updated savings entry (₱${entry.amount})`
+          : entry.kind === 'WITHDRAW'
           ? `Withdrew ₱${entry.amount}${goal ? ` from ${goal.title}` : ' from Alkansya'}`
           : `Saved ₱${entry.amount} to ${goal?.title || 'Alkansya'}!`
       );

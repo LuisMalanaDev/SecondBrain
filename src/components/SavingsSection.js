@@ -116,6 +116,7 @@ export default function SavingsSection({
 
   // Quick Deposit / Withdraw Modal
   const [txModalOpen, setTxModalOpen] = useState(false);
+  const [editingTxEntry, setEditingTxEntry] = useState(null);
   const [txGoalId, setTxGoalId] = useState(null);
   const [txKind, setTxKind] = useState('DEPOSIT');
   const [txAmount, setTxAmount] = useState('');
@@ -362,6 +363,7 @@ export default function SavingsSection({
 
   function openAlkansyaTxModal(kind = 'DEPOSIT') {
     hapticTap('light');
+    setEditingTxEntry(null);
     setTxGoalId(ALKANSYA_GOAL_ID);
     setTxKind(kind);
     setTxAmount('');
@@ -374,12 +376,26 @@ export default function SavingsSection({
 
   function openTxModal(goal, kind = 'DEPOSIT') {
     hapticTap('light');
+    setEditingTxEntry(null);
     setTxGoalId(goal.id);
     setTxKind(kind);
     setTxAmount('');
     setTxByRole(goal.mode === 'TOGETHER' ? goal.myRole || 'OWNER' : 'OWNER');
     setTxNote('');
     setTxDateKey(todayKey);
+    setTxError('');
+    setTxModalOpen(true);
+  }
+
+  function openEditTxModal(entry, goal = null) {
+    hapticTap('light');
+    setEditingTxEntry(entry);
+    setTxGoalId(goal ? goal.id : ALKANSYA_GOAL_ID);
+    setTxKind(entry.kind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT');
+    setTxAmount(String(entry.amount || ''));
+    setTxByRole(entry.byRole === 'PARTNER' ? 'PARTNER' : 'OWNER');
+    setTxNote(entry.note || '');
+    setTxDateKey(toLocalDateKey(entry.createdAt));
     setTxError('');
     setTxModalOpen(true);
   }
@@ -393,19 +409,25 @@ export default function SavingsSection({
       return;
     }
 
+    const preservedIso =
+      editingTxEntry && toLocalDateKey(editingTxEntry.createdAt) === txDateKey
+        ? editingTxEntry.createdAt
+        : dateKeyToIso(txDateKey);
+
     if (isAlkansyaTx) {
       const entry = {
-        id: makeId('alk'),
+        id: editingTxEntry?.id || makeId('alk'),
         goalId: ALKANSYA_GOAL_ID,
         kind: txKind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
         amount: Math.round(num * 100) / 100,
         byRole: 'OWNER',
-        byName: 'Me',
+        byName: editingTxEntry?.byName || 'Me',
         note: txNote.trim(),
-        createdAt: dateKeyToIso(txDateKey)
+        createdAt: preservedIso
       };
       hapticNotify('success');
       await onAddEntry?.(entry, null);
+      setEditingTxEntry(null);
       setTxModalOpen(false);
       return;
     }
@@ -417,18 +439,19 @@ export default function SavingsSection({
         : activeTxGoal.ownerName || 'Me';
 
     const entry = {
-      id: makeId('se'),
+      id: editingTxEntry?.id || makeId('se'),
       goalId: activeTxGoal.id,
       kind: txKind === 'WITHDRAW' ? 'WITHDRAW' : 'DEPOSIT',
       amount: Math.round(num * 100) / 100,
       byRole,
       byName,
       note: txNote.trim(),
-      createdAt: dateKeyToIso(txDateKey)
+      createdAt: preservedIso
     };
 
     hapticNotify('success');
     await onAddEntry?.(entry, activeTxGoal);
+    setEditingTxEntry(null);
     setTxModalOpen(false);
   }
 
@@ -597,14 +620,16 @@ export default function SavingsSection({
   }
 
   const txAmountNum = parseFloat(txAmount) || 0;
+  const oldTxSigned = editingTxEntry
+    ? editingTxEntry.kind === 'WITHDRAW'
+      ? -(Number(editingTxEntry.amount) || 0)
+      : Number(editingTxEntry.amount) || 0
+    : 0;
+  const newTxSigned = txKind === 'WITHDRAW' ? -txAmountNum : txAmountNum;
   const txPreviewSaved = isAlkansyaTx
-    ? txKind === 'WITHDRAW'
-      ? alkansyaStats.balance - txAmountNum
-      : alkansyaStats.balance + txAmountNum
+    ? alkansyaStats.balance - oldTxSigned + newTxSigned
     : activeTxGoal
-    ? txKind === 'WITHDRAW'
-      ? activeTxGoal.stats.savedAmount - txAmountNum
-      : activeTxGoal.stats.savedAmount + txAmountNum
+    ? activeTxGoal.stats.savedAmount - oldTxSigned + newTxSigned
     : 0;
   const txPreviewPct =
     activeTxGoal && activeTxGoal.targetAmount > 0
@@ -827,6 +852,13 @@ export default function SavingsSection({
                         {isWithdraw ? '-' : '+'}
                         {formatPeso(entry.amount)}
                       </Text>
+                      <TouchableOpacity
+                        onPress={() => openEditTxModal(entry, null)}
+                        style={{ padding: 4 }}
+                        hitSlop={8}
+                      >
+                        <Feather name="edit-2" size={13} color={colors.textSecondary} />
+                      </TouchableOpacity>
                       <TouchableOpacity
                         onPress={() => confirmDeleteEntry(entry)}
                         style={{ padding: 4 }}
@@ -1380,7 +1412,11 @@ export default function SavingsSection({
             <View style={styles.sheetHeader}>
               <View style={{ flex: 1, marginRight: 10 }}>
                 <Text style={styles.sheetTitle}>
-                  {isAlkansyaTx
+                  {editingTxEntry
+                    ? isAlkansyaTx
+                      ? 'Edit Alkansya Entry'
+                      : 'Edit Goal Entry'
+                    : isAlkansyaTx
                     ? txKind === 'WITHDRAW'
                       ? 'Take Out of Alkansya'
                       : 'Put in Alkansya'
@@ -1605,7 +1641,9 @@ export default function SavingsSection({
                 activeOpacity={0.85}
               >
                 <Text style={styles.saveBtnText}>
-                  {txKind === 'WITHDRAW'
+                  {editingTxEntry
+                    ? 'Save Changes'
+                    : txKind === 'WITHDRAW'
                     ? txAmountNum > 0
                       ? `Withdraw ${formatPeso(txAmountNum)}`
                       : 'Save Withdrawal'
@@ -1813,6 +1851,13 @@ export default function SavingsSection({
                               {isWithdraw ? '-' : '+'}
                               {formatPeso(entry.amount)}
                             </Text>
+                            <TouchableOpacity
+                              onPress={() => openEditTxModal(entry, activeDetailGoal)}
+                              style={{ padding: 4 }}
+                              hitSlop={8}
+                            >
+                              <Feather name="edit-2" size={13} color={colors.textSecondary} />
+                            </TouchableOpacity>
                             <TouchableOpacity
                               onPress={() => confirmDeleteEntry(entry)}
                               style={{ padding: 4 }}
