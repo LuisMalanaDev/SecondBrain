@@ -32,6 +32,8 @@ import {
 } from '../utils/helpers';
 import VaultItemCard from './VaultItemCard';
 import PaginationBar from './PaginationBar';
+import SafeToSpendCard from './SafeToSpendCard';
+import QuickLogStrip from './QuickLogStrip';
 import { computeSavingsGoalStats } from '../utils/savingsSync';
 
 const SEARCH_PAGE_SIZE = 8;
@@ -127,9 +129,18 @@ export default function HomeSection({
   items = [],
   expenses = [],
   events = [],
+  debts = [],
   savingsGoals = [],
   savingsEntries = [],
   savingsStats = { totalSaved: 0, goalCount: 0 },
+  dailyBudgetLimit = 0,
+  monthlyBudgetLimit = 0,
+  quickLogPresets,
+  onQuickLog,
+  onSaveQuickPresets,
+  accountUser = null,
+  accountSyncStatus = 'idle',
+  onOpenAccount,
   acknowledgedAlerts = {},
   onAcknowledgeAlert,
   stats,
@@ -578,6 +589,71 @@ export default function HomeSection({
                 </TouchableOpacity>
               );
             })()}
+
+            {/* Optional Cloud Account Sync Bar */}
+            {onOpenAccount && (
+              <TouchableOpacity
+                style={styles.heroCompactBar}
+                onPress={() => {
+                  hapticTap('light');
+                  onOpenAccount();
+                }}
+                activeOpacity={0.75}
+              >
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 6, flex: 1 }}>
+                  <PulseDot
+                    color={
+                      accountUser
+                        ? accountSyncStatus === 'synced'
+                          ? colors.success
+                          : accountSyncStatus === 'syncing'
+                          ? colors.warning
+                          : colors.textMuted
+                        : colors.textMuted
+                    }
+                    size={6}
+                    active={Boolean(accountUser && accountSyncStatus === 'synced')}
+                  />
+                  <Text style={styles.heroTagText} numberOfLines={1}>
+                    {accountUser
+                      ? `${accountUser.displayName || accountUser.email} • ${
+                          accountSyncStatus === 'synced'
+                            ? 'CLOUD SYNCED'
+                            : accountSyncStatus === 'syncing'
+                            ? 'SYNCING...'
+                            : 'CLOUD ACCOUNT'
+                        }`
+                      : 'OPTIONAL: SAVE DATA TO ACCOUNT'}
+                  </Text>
+                </View>
+                <View style={{ flexDirection: 'row', alignItems: 'center', gap: 4 }}>
+                  <Text style={styles.heroToggleText}>
+                    {accountUser ? 'Manage' : 'Sign In'}
+                  </Text>
+                  <Feather name="chevron-right" size={13} color={colors.textMuted} />
+                </View>
+              </TouchableOpacity>
+            )}
+
+            {/* Minimal Net Worth & Daily Safe-to-Spend Summary */}
+            <SafeToSpendCard
+              expenses={expenses}
+              expenseStats={expenseStats}
+              savingsStats={savingsStats}
+              debts={debts}
+              dailyBudgetLimit={dailyBudgetLimit}
+              monthlyBudgetLimit={monthlyBudgetLimit}
+              onSelectSection={onSelectSection}
+            />
+
+            {/* Flexible Quick-Log Presets (Tap to enter your exact amount!) */}
+            {onQuickLog && (
+              <QuickLogStrip
+                presets={quickLogPresets}
+                onQuickLog={onQuickLog}
+                onSavePresets={onSaveQuickPresets}
+              />
+            )}
 
             <View style={styles.snapshotGrid}>
               <View style={styles.snapshotRow}>

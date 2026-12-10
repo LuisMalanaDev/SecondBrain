@@ -113,6 +113,19 @@ import {
   syncEventNotifications,
   dismissTrayNotifications
 } from './src/utils/eventNotifications';
+import {
+  getCurrentAccountSession,
+  onAccountAuthChange,
+  signUpAccount,
+  signInAccount,
+  signOutAccount,
+  buildCloudSnapshotPayload,
+  countSnapshotRecords,
+  hasMeaningfulSnapshotData,
+  mergeVaultSnapshots,
+  fetchCloudVaultSnapshot,
+  uploadCloudVaultSnapshot
+} from './src/utils/supabaseAccount';
 
 import SectionDropdown from './src/components/SectionDropdown';
 import HomeSection from './src/components/HomeSection';
@@ -129,6 +142,8 @@ import SettingsModal from './src/components/SettingsModal';
 import ItemDetailModal from './src/components/ItemDetailModal';
 import PaginationBar from './src/components/PaginationBar';
 import TransferMoneyModal from './src/components/TransferMoneyModal';
+import AccountModal from './src/components/AccountModal';
+import { DEFAULT_QUICK_PRESETS } from './src/components/QuickLogStrip';
 
 const VAULT_PAGE_SIZE = 8;
 const DEFAULT_BOTTOM_TABS = ['HOME', 'EXPENSES', 'CALENDAR', 'NOTE'];
@@ -301,6 +316,16 @@ function AppShell({
     toId: ALKANSYA_GOAL_ID
   });
 
+  // Optional Cloud Account & Sync State
+  const [accountUser, setAccountUser] = useState(null);
+  const [accountModalVisible, setAccountModalVisible] = useState(false);
+  const [accountSyncStatus, setAccountSyncStatus] = useState('idle');
+  const [accountLastSyncedAt, setAccountLastSyncedAt] = useState(null);
+  const [accountSyncError, setAccountSyncError] = useState(null);
+  const [accountMissingTable, setAccountMissingTable] = useState(false);
+  const [accountPendingConflict, setAccountPendingConflict] = useState(null);
+  const accountHydratingRef = useRef(false);
+
   const [pinModal, setPinModal] = useState({
     visible: false,
     mode: 'verify',
@@ -311,15 +336,22 @@ function AppShell({
   });
 
   const [toastText, setToastText] = useState(null);
+  const [toastUndo, setToastUndo] = useState(null);
   const toastFade = useRef(new Animated.Value(0)).current;
   const toastTimeoutRef = useRef(null);
   const clipboardTimerRef = useRef(null);
   const appStateRef = useRef(AppState.currentState);
 
   const showToast = useCallback(
-    (msg) => {
+    (msg, opts = null) => {
       if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
       setToastText(msg);
+      const hasUndo = Boolean(opts && typeof opts.onUndo === 'function');
+      setToastUndo(
+        hasUndo
+          ? { label: opts.undoLabel || 'UNDO', onUndo: opts.onUndo }
+          : null
+      );
       Animated.timing(toastFade, {
         toValue: 1,
         duration: 150,
@@ -331,8 +363,11 @@ function AppShell({
           toValue: 0,
           duration: 200,
           useNativeDriver: true
-        }).start(() => setToastText(null));
-      }, 2200);
+        }).start(() => {
+          setToastText(null);
+          setToastUndo(null);
+        });
+      }, hasUndo ? opts.durationMs || 4500 : 2200);
     },
     [toastFade]
   );
@@ -651,6 +686,428 @@ function AppShell({
       showToast('Budget limits updated');
     },
     [settings, setSettings, showToast]
+  );
+
+  const handleSaveQuickPresets = useCallback(
+    async (nextPresets) => {
+      const next = {
+        ...settings,
+        quickLogPresets: Array.isArray(nextPresets) ? nextPresets : DEFAULT_QUICK_PRESETS
+      };
+      setSettings(next);
+      await saveVaultSettings(next);
+    },
+    [settings, setSettings]
+  );
+
+  const handleQuickLog = useCallback(
+    async ({ preset, amount, title }) => {
+      const val = Math.round((Number(amount) || 0) * 100) / 100;
+      if (!preset || val <= 0) return;
+      const ts = new Date().toISOString();
+
+      if (preset.kind === 'ALKANSYA') {
+        const entry = {
+          id: makeId('se'),
+          goalId: ALKANSYA_GOAL_ID,
+          kind: 'DEPOSIT',
+          amount: val,
+          byRole: 'OWNER',
+          byName: 'Me',
+          note: title || preset.label || 'Alkansya',
+          createdAt: ts
+        };
+        setSavingsEntries((prev) => [entry, ...prev]);
+        await addSavingsEntry(entry);
+        showToast(`Saved ₱${val.toLocaleString()} to Alkansya`, {
+          onUndo: async () => {
+            setSavingsEntries((prev) => prev.filter((e) => e.id !== entry.id));
+            await deleteSavingsEntryById(entry.id);
+            showToast('Alkansya entry undone');
+          }
+        });
+        return;
+      }
+
+      const kind = preset.kind === 'CASH_IN' ? 'CASH_IN' : 'EXPENSE';
+      const expEntry = {
+        id: makeId('exp'),
+        kind,
+        amount: val,
+        title: title || preset.label || (kind === 'CASH_IN' ? 'Cash Added' : 'Expense'),
+        category: kind === 'CASH_IN' ? 'Cash In' : preset.category || 'Other',
+        createdAt: ts
+      };
+      setExpenses((prev) => [expEntry, ...prev]);
+      await addExpenseEntry(expEntry);
+      showToast(
+        kind === 'CASH_IN'
+          ? `Added +₱${val.toLocaleString()} (${expEntry.title})`
+          : `Logged ${expEntry.title} -₱${val.toLocaleString()}`,
+        {
+          onUndo: async () => {
+            setExpenses((prev) => prev.filter((e) => e.id !== expEntry.id));
+            await deleteExpenseEntryById(expEntry.id);
+            showToast('Entry undone');
+          }
+        }
+      );
+    },
+    [setExpenses, setSavingsEntries, showToast]
+  );
+
+  // ============================================================================
+  // OPTIONAL ACCOUNT & CLOUD VAULT SYNC (Claims local data safely on sign-up!)
+  // ============================================================================
+  const buildCurrentLocalSnapshot = useCallback(
+    () =>
+      buildCloudSnapshotPayload({
+        items,
+        expenses,
+        events,
+        savingsGoals,
+        savingsEntries,
+        debts,
+        settings,
+        companionState,
+        acknowledgedAlerts
+      }),
+    [
+      items,
+      expenses,
+      events,
+      savingsGoals,
+      savingsEntries,
+      debts,
+      settings,
+      companionState,
+      acknowledgedAlerts
+    ]
+  );
+
+  const localAccountCounts = useMemo(
+    () =>
+      countSnapshotRecords({
+        items,
+        expenses,
+        events,
+        savingsGoals,
+        savingsEntries,
+        debts
+      }),
+    [items, expenses, events, savingsGoals, savingsEntries, debts]
+  );
+
+  const applySnapshotToLocal = useCallback(
+    async (snap) => {
+      if (!snap || typeof snap !== 'object') return;
+      accountHydratingRef.current = true;
+      try {
+        const nextItems = Array.isArray(snap.items) ? snap.items : [];
+        const nextExpenses = Array.isArray(snap.expenses) ? snap.expenses : [];
+        const nextEvents = Array.isArray(snap.events) ? snap.events : [];
+        const nextGoals = Array.isArray(snap.savingsGoals) ? snap.savingsGoals : [];
+        const nextEntries = Array.isArray(snap.savingsEntries) ? snap.savingsEntries : [];
+        const nextDebts = Array.isArray(snap.debts) ? snap.debts : [];
+
+        setItems(nextItems);
+        setExpenses(nextExpenses);
+        setEvents(nextEvents);
+        setSavingsGoals(nextGoals);
+        setSavingsEntries(nextEntries);
+        setDebts(nextDebts);
+
+        await replaceAllVaultItems(nextItems);
+        await replaceAllExpenses(nextExpenses);
+        await replaceAllVaultEvents(nextEvents);
+        await replaceAllSavings(nextGoals, nextEntries);
+        await replaceAllDebts(nextDebts);
+
+        if (snap.settings && typeof snap.settings === 'object') {
+          const mergedSettings = { ...settings, ...snap.settings };
+          setSettings(mergedSettings);
+          await saveVaultSettings(mergedSettings);
+        }
+        if (snap.companionState && typeof snap.companionState === 'object') {
+          const mergedComp = { ...DEFAULT_COMPANION_STATE, ...snap.companionState };
+          setCompanionState(mergedComp);
+          await saveCompanionState(mergedComp);
+        }
+        if (snap.acknowledgedAlerts && typeof snap.acknowledgedAlerts === 'object') {
+          setAcknowledgedAlerts(snap.acknowledgedAlerts);
+          await saveAcknowledgedAlerts(snap.acknowledgedAlerts);
+        }
+      } finally {
+        setTimeout(() => {
+          accountHydratingRef.current = false;
+        }, 600);
+      }
+    },
+    [
+      settings,
+      setItems,
+      setExpenses,
+      setEvents,
+      setSavingsGoals,
+      setSavingsEntries,
+      setDebts,
+      setSettings,
+      setCompanionState,
+      setAcknowledgedAlerts
+    ]
+  );
+
+  const uploadCurrentAccountSnapshot = useCallback(
+    async (userOverride = null, payloadOverride = null, showFeedback = false) => {
+      const activeUser = userOverride || accountUser;
+      if (!activeUser?.id) return { ok: false };
+      setAccountSyncStatus('syncing');
+      setAccountSyncError(null);
+
+      const payload = payloadOverride || buildCurrentLocalSnapshot();
+      const res = await uploadCloudVaultSnapshot(activeUser, payload);
+      if (res.ok) {
+        setAccountSyncStatus('synced');
+        setAccountLastSyncedAt(res.updatedAt);
+        setAccountMissingTable(false);
+        if (showFeedback) showToast('Cloud backup synced!');
+      } else {
+        setAccountMissingTable(Boolean(res.missingTable));
+        setAccountSyncStatus(res.missingTable ? 'error' : 'offline');
+        setAccountSyncError(res.error || 'Could not sync right now');
+        if (showFeedback) showToast(res.error || 'Sync failed — saved locally');
+      }
+      return res;
+    },
+    [accountUser, buildCurrentLocalSnapshot, showToast]
+  );
+
+  // Restore saved Supabase account session on app start
+  useEffect(() => {
+    let active = true;
+    getCurrentAccountSession().then((u) => {
+      if (active && u) {
+        setAccountUser(u);
+      }
+    });
+    const unsub = onAccountAuthChange((u) => {
+      if (active) setAccountUser(u);
+    });
+    return () => {
+      active = false;
+      unsub();
+    };
+  }, []);
+
+  // Debounced auto-sync whenever signed-in user modifies local vault data
+  useEffect(() => {
+    if (!isLoaded || !accountUser?.id || accountPendingConflict || accountHydratingRef.current) {
+      return;
+    }
+    const timer = setTimeout(() => {
+      uploadCurrentAccountSnapshot(accountUser, null, false);
+    }, 1800);
+    return () => clearTimeout(timer);
+  }, [
+    isLoaded,
+    accountUser?.id,
+    accountPendingConflict,
+    items,
+    expenses,
+    events,
+    savingsGoals,
+    savingsEntries,
+    debts,
+    settings,
+    companionState,
+    acknowledgedAlerts
+  ]);
+
+  const handleAccountSignUp = useCallback(
+    async ({ email, password, displayName }) => {
+      const res = await signUpAccount(email, password, displayName);
+      if (!res.ok) return res;
+      const newUser = res.user;
+      setAccountUser(newUser);
+
+      const localSnap = buildCurrentLocalSnapshot();
+      const counts = countSnapshotRecords(localSnap);
+      const upRes = await uploadCurrentAccountSnapshot(newUser, localSnap, false);
+
+      if (upRes.ok) {
+        showToast(
+          counts.total > 0
+            ? `Account created! Saved ${counts.total} existing records.`
+            : 'Account created! Starting fresh & ready to sync.'
+        );
+      } else if (upRes.missingTable) {
+        showToast('Account created! Run 1-time SQL in Supabase to enable sync.');
+      }
+      return { ok: true };
+    },
+    [buildCurrentLocalSnapshot, uploadCurrentAccountSnapshot, showToast]
+  );
+
+  const handleAccountSignIn = useCallback(
+    async ({ email, password }) => {
+      const res = await signInAccount(email, password);
+      if (!res.ok) return res;
+      const signedUser = res.user;
+      setAccountUser(signedUser);
+
+      const cloudRes = await fetchCloudVaultSnapshot(signedUser.id);
+      if (!cloudRes.ok) {
+        setAccountMissingTable(Boolean(cloudRes.missingTable));
+        setAccountSyncStatus(cloudRes.missingTable ? 'error' : 'offline');
+        setAccountSyncError(cloudRes.error || null);
+        showToast('Signed in! (Cloud table setup needed for sync)');
+        return { ok: true };
+      }
+
+      const localSnap = buildCurrentLocalSnapshot();
+      const localHas = hasMeaningfulSnapshotData(localSnap);
+      const cloudHas = hasMeaningfulSnapshotData(cloudRes.snapshot);
+
+      if (cloudHas && !localHas) {
+        await applySnapshotToLocal(cloudRes.snapshot);
+        setAccountSyncStatus('synced');
+        setAccountLastSyncedAt(cloudRes.updatedAt);
+        const c = countSnapshotRecords(cloudRes.snapshot);
+        showToast(`Signed in! Restored ${c.total} records from cloud.`);
+        setAccountModalVisible(false);
+      } else if (localHas && !cloudHas) {
+        await uploadCurrentAccountSnapshot(signedUser, localSnap, false);
+        const c = countSnapshotRecords(localSnap);
+        showToast(`Signed in! Backed up ${c.total} phone records to cloud.`);
+        setAccountModalVisible(false);
+      } else if (localHas && cloudHas) {
+        setAccountPendingConflict({
+          user: signedUser,
+          localCounts: countSnapshotRecords(localSnap),
+          cloudCounts: countSnapshotRecords(cloudRes.snapshot),
+          cloudSnapshot: cloudRes.snapshot,
+          cloudUpdatedAt: cloudRes.updatedAt
+        });
+      } else {
+        setAccountSyncStatus('synced');
+        setAccountLastSyncedAt(cloudRes.updatedAt || new Date().toISOString());
+        showToast(`Signed in as ${signedUser.displayName}`);
+        setAccountModalVisible(false);
+      }
+      return { ok: true };
+    },
+    [buildCurrentLocalSnapshot, applySnapshotToLocal, uploadCurrentAccountSnapshot, showToast]
+  );
+
+  const handleResolveAccountConflict = useCallback(
+    async (choice) => {
+      if (!accountPendingConflict) return;
+      const { user: conflictUser, cloudSnapshot, cloudUpdatedAt } = accountPendingConflict;
+      const localSnap = buildCurrentLocalSnapshot();
+      setAccountPendingConflict(null);
+
+      if (choice === 'MERGE') {
+        const merged = mergeVaultSnapshots(localSnap, cloudSnapshot);
+        await applySnapshotToLocal(merged);
+        const payload = buildCloudSnapshotPayload(merged);
+        await uploadCurrentAccountSnapshot(conflictUser, payload, false);
+        const c = countSnapshotRecords(merged);
+        showToast(`Merged safely! ${c.total} total records synced.`);
+      } else if (choice === 'CLOUD') {
+        await applySnapshotToLocal(cloudSnapshot);
+        setAccountSyncStatus('synced');
+        setAccountLastSyncedAt(cloudUpdatedAt);
+        showToast('Restored cloud backup onto this phone.');
+      } else if (choice === 'LOCAL') {
+        await uploadCurrentAccountSnapshot(conflictUser, localSnap, false);
+        showToast('Kept this phone data and updated cloud.');
+      }
+      setAccountModalVisible(false);
+    },
+    [
+      accountPendingConflict,
+      buildCurrentLocalSnapshot,
+      applySnapshotToLocal,
+      uploadCurrentAccountSnapshot,
+      showToast
+    ]
+  );
+
+  const handleRestoreFromCloud = useCallback(async () => {
+    if (!accountUser?.id) return;
+    setAccountSyncStatus('syncing');
+    const res = await fetchCloudVaultSnapshot(accountUser.id);
+    if (!res.ok) {
+      setAccountSyncStatus('error');
+      setAccountSyncError(res.error || 'Could not download cloud backup');
+      showToast(res.error || 'Restore failed');
+      return;
+    }
+    if (!hasMeaningfulSnapshotData(res.snapshot)) {
+      setAccountSyncStatus('synced');
+      showToast('No saved records found in cloud yet');
+      return;
+    }
+    await applySnapshotToLocal(res.snapshot);
+    setAccountSyncStatus('synced');
+    setAccountLastSyncedAt(res.updatedAt);
+    const c = countSnapshotRecords(res.snapshot);
+    showToast(`Restored ${c.total} records from cloud!`);
+  }, [accountUser, applySnapshotToLocal, showToast]);
+
+  const handleAccountSignOut = useCallback(
+    async ({ clearLocal = false } = {}) => {
+      if (accountUser?.id) {
+        await uploadCurrentAccountSnapshot(accountUser, null, false);
+      }
+      await signOutAccount();
+      setAccountUser(null);
+      setAccountSyncStatus('idle');
+      setAccountLastSyncedAt(null);
+      setAccountSyncError(null);
+      setAccountMissingTable(false);
+      setAccountPendingConflict(null);
+
+      if (clearLocal) {
+        accountHydratingRef.current = true;
+        setItems([]);
+        setExpenses([]);
+        setEvents([]);
+        setSavingsGoals([]);
+        setSavingsEntries([]);
+        setDebts([]);
+        setAcknowledgedAlerts({});
+        setCompanionState(DEFAULT_COMPANION_STATE);
+        await replaceAllVaultItems([]);
+        await clearAllExpenses();
+        await clearAllVaultEvents();
+        await clearAllSavings();
+        await clearAllDebts();
+        await saveAcknowledgedAlerts({});
+        await saveCompanionState(DEFAULT_COMPANION_STATE);
+        clearAllMediaFiles();
+        setTimeout(() => {
+          accountHydratingRef.current = false;
+        }, 400);
+        showToast('Signed out & cleared phone data (ready for fresh start)');
+      } else {
+        showToast('Signed out (your data remains safely on this phone)');
+      }
+      setAccountModalVisible(false);
+    },
+    [
+      accountUser,
+      uploadCurrentAccountSnapshot,
+      setItems,
+      setExpenses,
+      setEvents,
+      setSavingsGoals,
+      setSavingsEntries,
+      setDebts,
+      setAcknowledgedAlerts,
+      setCompanionState,
+      showToast
+    ]
   );
 
   const syncCloudSavingsNow = useCallback(
@@ -1967,9 +2424,18 @@ function AppShell({
           items={items}
           expenses={expenses}
           events={events}
+          debts={debts}
           savingsGoals={savingsGoals}
           savingsEntries={savingsEntries}
           savingsStats={savingsStats}
+          dailyBudgetLimit={Number(settings.dailyBudgetLimit) || 0}
+          monthlyBudgetLimit={Number(settings.monthlyBudgetLimit) || 0}
+          quickLogPresets={settings.quickLogPresets || DEFAULT_QUICK_PRESETS}
+          onQuickLog={handleQuickLog}
+          onSaveQuickPresets={handleSaveQuickPresets}
+          accountUser={accountUser}
+          accountSyncStatus={accountSyncStatus}
+          onOpenAccount={() => setAccountModalVisible(true)}
           acknowledgedAlerts={acknowledgedAlerts}
           onAcknowledgeAlert={handleAcknowledgeAlert}
           stats={stats}
@@ -1995,8 +2461,12 @@ function AppShell({
         <ExpensesSection
           expenses={expenses}
           debts={debts}
+          savingsStats={savingsStats}
           dailyBudgetLimit={Number(settings.dailyBudgetLimit) || 0}
           monthlyBudgetLimit={Number(settings.monthlyBudgetLimit) || 0}
+          quickLogPresets={settings.quickLogPresets || DEFAULT_QUICK_PRESETS}
+          onQuickLog={handleQuickLog}
+          onSaveQuickPresets={handleSaveQuickPresets}
           onUpdateBudgetLimits={handleUpdateBudgetLimits}
           onOpenTransfer={(fromId = 'CASH', toId = ALKANSYA_GOAL_ID) =>
             setTransferModal({ visible: true, fromId, toId })
@@ -2272,10 +2742,28 @@ function AppShell({
         })}
       </View>
 
-      {/* Toast */}
+      {/* Toast (with optional 1-tap UNDO action) */}
       {toastText && (
         <Animated.View style={[styles.toastContainer, { opacity: toastFade }]}>
-          <Text style={styles.toastText}>{toastText}</Text>
+          <Text style={styles.toastText} numberOfLines={1}>
+            {toastText}
+          </Text>
+          {toastUndo && (
+            <TouchableOpacity
+              style={styles.toastUndoBtn}
+              onPress={() => {
+                hapticTap('medium');
+                const fn = toastUndo.onUndo;
+                if (toastTimeoutRef.current) clearTimeout(toastTimeoutRef.current);
+                setToastText(null);
+                setToastUndo(null);
+                fn && fn();
+              }}
+              hitSlop={8}
+            >
+              <Text style={styles.toastUndoText}>{toastUndo.label}</Text>
+            </TouchableOpacity>
+          )}
         </Animated.View>
       )}
 
@@ -2348,6 +2836,12 @@ function AppShell({
         onClose={() => setSettingsVisible(false)}
         pinCode={pinCode}
         settings={settings}
+        accountUser={accountUser}
+        accountSyncStatus={accountSyncStatus}
+        onOpenAccount={() => {
+          setSettingsVisible(false);
+          setTimeout(() => setAccountModalVisible(true), 120);
+        }}
         onUpdateSettings={handleUpdateSettings}
         onRequestSetPin={promptSetPin}
         onRequestRemovePin={promptRemovePin}
@@ -2359,6 +2853,26 @@ function AppShell({
         debts={debts}
         onRestoreBackup={handleRestoreBackup}
         onClearAllItems={handleClearAllItems}
+        onShowToast={showToast}
+      />
+
+      {/* Optional Account & Cloud Sync Modal */}
+      <AccountModal
+        visible={accountModalVisible}
+        onClose={() => setAccountModalVisible(false)}
+        accountUser={accountUser}
+        syncStatus={accountSyncStatus}
+        lastSyncedAt={accountLastSyncedAt}
+        syncError={accountSyncError}
+        missingTable={accountMissingTable}
+        localCounts={localAccountCounts}
+        pendingConflict={accountPendingConflict}
+        onSignUp={handleAccountSignUp}
+        onSignIn={handleAccountSignIn}
+        onResolveConflict={handleResolveAccountConflict}
+        onManualSync={() => uploadCurrentAccountSnapshot(accountUser, null, true)}
+        onRestoreFromCloud={handleRestoreFromCloud}
+        onSignOut={handleAccountSignOut}
         onShowToast={showToast}
       />
     </SafeAreaView>
@@ -2594,17 +3108,34 @@ const makeStyles = (colors) =>
       position: 'absolute',
       bottom: Platform.OS === 'ios' ? 92 : 84,
       alignSelf: 'center',
+      maxWidth: '90%',
+      flexDirection: 'row',
+      alignItems: 'center',
+      gap: 10,
       backgroundColor: colors.surfaceElevated,
       borderWidth: 1,
       borderColor: colors.borderHover,
       borderRadius: 18,
-      paddingHorizontal: 16,
+      paddingHorizontal: 14,
       paddingVertical: 8
     },
     toastText: {
       color: colors.textPrimary,
       fontSize: 12,
-      fontWeight: '600'
+      fontWeight: '600',
+      flexShrink: 1
+    },
+    toastUndoBtn: {
+      backgroundColor: colors.solidBtnBg,
+      paddingHorizontal: 10,
+      paddingVertical: 4,
+      borderRadius: 10
+    },
+    toastUndoText: {
+      color: colors.solidBtnText,
+      fontSize: 10.5,
+      fontWeight: '800',
+      letterSpacing: 0.6
     },
     privacyCurtain: {
       ...StyleSheet.absoluteFillObject,

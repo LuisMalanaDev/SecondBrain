@@ -33,6 +33,9 @@ export default function SettingsModal({
   onClose,
   pinCode,
   settings = {},
+  accountUser = null,
+  accountSyncStatus = 'idle',
+  onOpenAccount,
   onUpdateSettings,
   onRequestSetPin,
   onRequestRemovePin,
@@ -280,6 +283,47 @@ export default function SettingsModal({
             contentContainerStyle={styles.bodyContent}
             showsVerticalScrollIndicator={false}
           >
+            {/* OPTIONAL CLOUD ACCOUNT & SYNC */}
+            {onOpenAccount && (
+              <View style={styles.section}>
+                <Text style={styles.sectionHeader}>CLOUD ACCOUNT (OPTIONAL)</Text>
+                <TouchableOpacity
+                  style={styles.rowCard}
+                  onPress={() => {
+                    hapticTap('light');
+                    onOpenAccount();
+                  }}
+                  activeOpacity={0.75}
+                >
+                  <View style={styles.rowCardLeft}>
+                    <Text style={styles.rowCardTitle} numberOfLines={1}>
+                      {accountUser
+                        ? `${accountUser.displayName || 'Vault Account'}`
+                        : 'Sign In / Create Account'}
+                    </Text>
+                    <Text style={styles.rowCardSub} numberOfLines={1}>
+                      {accountUser
+                        ? `${accountUser.email} • ${
+                            accountSyncStatus === 'synced'
+                              ? 'Cloud Synced'
+                              : accountSyncStatus === 'syncing'
+                              ? 'Syncing...'
+                              : accountSyncStatus === 'offline'
+                              ? 'Offline'
+                              : 'Manage Sync'
+                          }`
+                        : 'Save existing data to cloud & restore on new phones'}
+                    </Text>
+                  </View>
+                  <Feather
+                    name={accountUser ? 'check-circle' : 'chevron-right'}
+                    size={16}
+                    color={accountUser ? colors.success : colors.textMuted}
+                  />
+                </TouchableOpacity>
+              </View>
+            )}
+
             {/* APPEARANCE */}
             <View style={styles.section}>
               <Text style={styles.sectionHeader}>APPEARANCE</Text>

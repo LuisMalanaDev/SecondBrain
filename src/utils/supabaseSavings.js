@@ -6,6 +6,7 @@
 // ============================================================================
 
 import { createClient } from '@supabase/supabase-js';
+import AsyncStorage from '@react-native-async-storage/async-storage';
 import { formatPeso, nowIso } from './helpers';
 import { computeSavingsGoalStats } from './savingsSync';
 
@@ -14,8 +15,9 @@ export const SUPABASE_PUBLISHABLE_KEY = 'sb_publishable_tSYCjdYYgUwcl6ZiP-CTlA_Q
 
 export const supabase = createClient(SUPABASE_URL, SUPABASE_PUBLISHABLE_KEY, {
   auth: {
-    persistSession: false,
-    autoRefreshToken: false,
+    storage: AsyncStorage,
+    persistSession: true,
+    autoRefreshToken: true,
     detectSessionInUrl: false
   }
 });

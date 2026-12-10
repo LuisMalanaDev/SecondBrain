@@ -34,6 +34,8 @@ import {
 import DatePickerModal from './DatePickerModal';
 import PaginationBar from './PaginationBar';
 import UtangTabView from './UtangTabView';
+import SafeToSpendCard from './SafeToSpendCard';
+import QuickLogStrip from './QuickLogStrip';
 
 const EXPENSES_PAGE_SIZE = 12;
 
@@ -57,8 +59,12 @@ const KIND_FILTERS = [
 export default function ExpensesSection({
   expenses = [],
   debts = [],
+  savingsStats,
   dailyBudgetLimit = 0,
   monthlyBudgetLimit = 0,
+  quickLogPresets,
+  onQuickLog,
+  onSaveQuickPresets,
   onUpdateBudgetLimits,
   onOpenTransfer,
   onAddEntry,
@@ -518,6 +524,26 @@ export default function ExpensesSection({
                 </TouchableOpacity>
               </View>
             </View>
+
+            {/* Compact Safe-to-Spend + Net Worth Strip */}
+            <SafeToSpendCard
+              expenses={expenses}
+              expenseStats={overallStats}
+              savingsStats={savingsStats}
+              debts={debts}
+              dailyBudgetLimit={dailyBudgetLimit}
+              monthlyBudgetLimit={monthlyBudgetLimit}
+              compact={true}
+            />
+
+            {/* Flexible Quick-Log Presets Strip */}
+            {onQuickLog && (
+              <QuickLogStrip
+                presets={quickLogPresets}
+                onQuickLog={onQuickLog}
+                onSavePresets={onSaveQuickPresets}
+              />
+            )}
 
             {/* Daily & Monthly Budget Limit Meter */}
             {(dailyBudgetLimit > 0 || monthlyBudgetLimit > 0) && (
